@@ -1,10 +1,22 @@
-/* ironsword_transform - Standalone ROM transformer for
+/* ironsword_transform v2.0.0 - Standalone ROM transformer for
  * Ironsword: Wizards & Warriors II (USA) -> nes_vert v3.
  * Zero copyrighted ROM bytes are embedded in this source file.
- * Validates Mapper 7 / 256KB PRG / CHR-RAM / SHA-1, expands PRG to 512KB
- * (16x32KB AxROM), injects real 6502 vertical-mode code targeting $4100-$4126
- * and $410E into Bank 8 + Bank 0 NMI trampoline ($FFE3 -> $FF54), and appends
- * a 64-byte NESV v3 trailer. */
+ *
+ * v2: the extra picture above and below the playfield is decoded from the
+ * game's own room maps. v1.x copied it out of video memory (CIRAM), which only
+ * holds 240 lines while the tall view needs 280, so rows had to repeat.
+ *
+ * ROM layout after the transform (32KB AxROM banks):
+ *   0-7  original game (bank 0 gets the NMI trampoline)
+ *   8    copy of bank 5 (room maps) + background runtime at $FA00
+ *   9    copy of bank 1 (sprite layouts) + sprite runtime at $8000
+ *
+ * Map format, bank 5, one 6-byte record per room at $88AF + room*6:
+ *   +0 page grid    byte  [pageY*pagesWide + pageX] -> page id
+ *   +2 page table   word  [page id]  -> 64 block ids (8x8 blocks of 32x32 px)
+ *   +4 block table  word  [block id] -> 16 tiles     (4x4 tiles)
+ * The game keeps the live copies in $31-$36, page row offsets in $038B,
+ * camera X in $53/$54, camera Y in $55/$56, last page column/row in $40/$41. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -16,42 +28,6 @@
 #define IS_DST_PRG_SIZE   (512u * 1024u)
 #define IS_SRC_SHA1       "03130f8464b3f4418427bf124eb15fbaeb86e09d"
 #define NESV3_FOOTER_SIZE 64u
-
-typedef struct {
-    uint8_t *buf;
-    size_t   pos;
-    size_t   base_addr;
-} asm_t;
-
-static inline uint16_t a_pc(const asm_t *a) { return (uint16_t)(a->base_addr + a->pos); }
-static inline void a_b(asm_t *a, uint8_t b) { a->buf[a->pos++] = b; }
-static inline void a_w(asm_t *a, uint16_t w) { a_b(a, (uint8_t)(w & 0xFFu)); a_b(a, (uint8_t)(w >> 8)); }
-static inline void a_lda_i(asm_t *a, uint8_t v)  { a_b(a, 0xA9); a_b(a, v); }
-static inline void a_lda_z(asm_t *a, uint8_t z)  { a_b(a, 0xA5); a_b(a, z); }
-static inline void a_lda_a(asm_t *a, uint16_t w) { a_b(a, 0xAD); a_w(a, w); }
-static inline void a_sta_a(asm_t *a, uint16_t w) { a_b(a, 0x8D); a_w(a, w); }
-static inline void a_ldx_i(asm_t *a, uint8_t v)  { a_b(a, 0xA2); a_b(a, v); }
-static inline void a_ldx_a(asm_t *a, uint16_t w) { a_b(a, 0xAE); a_w(a, w); }
-static inline void a_stx_a(asm_t *a, uint16_t w) { a_b(a, 0x8E); a_w(a, w); }
-static inline void a_ldy_i(asm_t *a, uint8_t v)  { a_b(a, 0xA0); a_b(a, v); }
-static inline void a_sty_a(asm_t *a, uint16_t w) { a_b(a, 0x8C); a_w(a, w); }
-static inline void a_ldy_a(asm_t *a, uint16_t w) { a_b(a, 0xAC); a_w(a, w); }
-static inline void a_and_i(asm_t *a, uint8_t v)  { a_b(a, 0x29); a_b(a, v); }
-static inline void a_cmp_i(asm_t *a, uint8_t v)  { a_b(a, 0xC9); a_b(a, v); }
-static inline void a_cpx_i(asm_t *a, uint8_t v)  { a_b(a, 0xE0); a_b(a, v); }
-static inline void a_adc_i(asm_t *a, uint8_t v)  { a_b(a, 0x69); a_b(a, v); }
-static inline void a_sbc_i(asm_t *a, uint8_t v)  { a_b(a, 0xE9); a_b(a, v); }
-static inline void a_jmp(asm_t *a, uint16_t w)   { a_b(a, 0x4C); a_w(a, w); }
-static inline void a_jsr(asm_t *a, uint16_t w)   { a_b(a, 0x20); a_w(a, w); }
-static inline size_t a_br(asm_t *a, uint8_t op)  { a_b(a, op); size_t p = a->pos; a_b(a, 0); return p; }
-static inline void a_patch_br(asm_t *a, size_t p, uint16_t target) {
-    int diff = (int)target - (int)(a->base_addr + p + 1u);
-    if (diff < -128 || diff > 127) {
-        fprintf(stderr, "INTERNAL: branch out of range (%d)\n", diff);
-        exit(2);
-    }
-    a->buf[p] = (uint8_t)(int8_t)diff;
-}
 
 static uint8_t *read_file(const char *path, size_t *out_len) {
     FILE *fp = fopen(path, "rb");
@@ -74,383 +50,452 @@ static void write_le16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
-/* Relocated after full 63-stage + 1200f title RAM safety trace + Bank 0 $C968 HUD audit:
- *  - Avoids $0100-$011F (title), $01A4-$01D5 (IceFire HUD read at B0:$C968),
- *    $0438/$048D-$049E/$04D4-$04F3 ($02/$1C), and $0580-$05B1 ($39).
- *  - Uses ONLY the 3 verified-zero non-stack runs:
- *      $0447-$0450 (10B), $0454-$045D (10B), $068A-$0699 (16B)
- *    with an 8-byte chunked row streamer (4x8 cols = 32 cols) so zero 32B buffer is needed. */
-#define RAM_EXIT_TRAMP 0x0447u /*  8 bytes in $0447-$0450 */
-#define RAM_NT_ROW     0x044Fu /*  1 byte:  CIRAM row index (0..29) */
-#define RAM_BAND_Y     0x0450u /*  1 byte:  EXT_BG destination row */
-#define RAM_ROW_BUF    0x0454u /*  8 bytes chunk buffer in $0454-$045D */
-#define RAM_CHUNK_COL  0x045Cu /*  1 byte:  chunk start col (0, 8, 16, 24) */
-#define RAM_ROW_NZ     0x045Du /*  1 byte:  non-zero tile count across full 32-col row */
-#define RAM_ATTR_BUF   0x068Au /*  8 bytes in $068A-$0699 */
-#define RAM_TOP_BASE   0x0692u /*  1 byte:  (sy>>3) % 30 */
-#define RAM_ATTR_SHIFT 0x0693u /*  1 byte:  temp */
-#define RAM_LOOP_Y     0x0694u /*  1 byte:  temp loop counter */
-#define RAM_NT_HI      0x0695u /*  1 byte:  $20 or $24 (active nametable high byte) */
-#define RAM_COL_SAVE   0x0696u /*  1 byte:  temp column index */
-#define RAM_ADDR_HI    0x0697u /*  1 byte:  temp PPU address high */
-#define RAM_ADDR_LO    0x0698u /*  1 byte:  temp PPU address low */
-#define RAM_ATTR_VAL   0x0699u /*  1 byte:  temp attr byte */
+/* ---- Tiny 6502 assembler with labels ------------------------------------ */
+#define MAX_LBL 96
+#define MAX_FIX 256
+typedef struct {
+    uint8_t *bank;               /* 32KB bank image */
+    unsigned pc;
+    int      lbl[MAX_LBL];
+    struct { unsigned at; int l; int rel; } fix[MAX_FIX];
+    int      nfix;
+} asm_t;
 
-/* Build Bank 8 vertical-mode runtime ($8000+).
- * - Gameplay ($0452/$0453 == $BA66 && $0700 == 175):
- *     Enables 256x344 (pad 60/44, hud 1/176/64).
- *     Reads REAL live CIRAM rows + exact 2-bit attribute quadrant packing:
- *       * Band 0 (top, 8 rows = 64px >= 60px):
- *           - if scroll_y ($03) == 0: repeat row 0 upward (seamless sky/tree/shop ceiling)
- *           - if scroll_y ($03) >  0: real ceiling rows (top_row + 22 .. top_row + 29) mod 30
- *       * Band 1 (bottom, 6 rows = 48px >= 44px):
- *           - real rows (top_row + 22 .. top_row + 27) mod 30 with fine_y = scroll_y & 7
- *             and masking out Sprite 0 anchor tile ($B8) at col 1 of row 22.
- * - Pause ($0452/$0453 == $B543):
- *     Preserves current vertical state WITHOUT touching $2000/$2002/$2006/$2007!
- * - All other NMIs (Title, Intro, Loading $FF9A, Item screens $B4E8):
- *     Disables vertical mode ($4100 = 0, centered native 256x240). */
-static void build_bank8_code(uint8_t *b8, const uint8_t *b0_stub) {
-    memset(b8, 0xFF, 0x8000u);
-    memcpy(b8 + 0x7F80u, b0_stub, 0x80u);
+static void a_begin(asm_t *a, uint8_t *bank, unsigned org) {
+    memset(a, 0, sizeof(*a)); a->bank = bank; a->pc = org;
+    for (int i = 0; i < MAX_LBL; i++) a->lbl[i] = -1;
+}
+static void a_b(asm_t *a, unsigned v) { a->bank[a->pc++ - 0x8000u] = (uint8_t)v; }
+static void op0(asm_t *a, unsigned op)             { a_b(a, op); }
+static void op1(asm_t *a, unsigned op, unsigned v) { a_b(a, op); a_b(a, v); }
+static void op2(asm_t *a, unsigned op, unsigned w) { a_b(a, op); a_b(a, w & 0xFFu); a_b(a, w >> 8); }
+static void L(asm_t *a, int l)                     { a->lbl[l] = (int)a->pc; }
+static void add_fix(asm_t *a, int l, int rel) {
+    if (a->nfix >= MAX_FIX) { fprintf(stderr, "INTERNAL: too many fixups\n"); exit(2); }
+    a->fix[a->nfix].at = a->pc; a->fix[a->nfix].l = l; a->fix[a->nfix++].rel = rel;
+}
+static void br(asm_t *a, unsigned op, int l) { a_b(a, op); add_fix(a, l, 1); a_b(a, 0); }
+static void jp(asm_t *a, unsigned op, int l) { a_b(a, op); add_fix(a, l, 0); a_b(a, 0); a_b(a, 0); }
+static void a_end(asm_t *a) {
+    for (int i = 0; i < a->nfix; i++) {
+        int t = a->lbl[a->fix[i].l]; unsigned at = a->fix[i].at;
+        if (t < 0) { fprintf(stderr, "INTERNAL: undefined label %d\n", a->fix[i].l); exit(2); }
+        if (a->fix[i].rel) {
+            int d = t - (int)(at + 1u);
+            if (d < -128 || d > 127) { fprintf(stderr, "INTERNAL: branch out of range (label %d, %d)\n", a->fix[i].l, d); exit(2); }
+            a->bank[at - 0x8000u] = (uint8_t)d;
+        } else {
+            a->bank[at - 0x8000u] = (uint8_t)(t & 0xFF); a->bank[at + 1u - 0x8000u] = (uint8_t)(t >> 8);
+        }
+    }
+}
+enum { /* opcodes used below */
+    LDA_I=0xA9, LDA_Z=0xA5, LDA_A=0xAD, LDA_AX=0xBD, LDA_AY=0xB9, LDA_IY=0xB1, LDA_ZX=0xB5,
+    STA_Z=0x85, STA_A=0x8D, STA_AX=0x9D, STA_ZX=0x95, STX_Z=0x86, STX_A=0x8E, STY_Z=0x84,
+    LDX_I=0xA2, LDX_Z=0xA6, LDY_I=0xA0, LDY_Z=0xA4,
+    ADC_I=0x69, ADC_Z=0x65, SBC_I=0xE9, SBC_Z=0xE5, CMP_I=0xC9, CMP_Z=0xC5, CMP_A=0xCD, CPX_I=0xE0,
+    AND_I=0x29, ORA_I=0x09, ORA_Z=0x05, EOR_I=0x49, EOR_Z=0x45,
+    INC_Z=0xE6, DEC_Z=0xC6, ASL_A=0x0A, LSR_A=0x4A, ROL_A=0x2A,
+    TAX=0xAA, TAY=0xA8, TXA=0x8A, TYA=0x98, INX=0xE8, INY=0xC8, DEX=0xCA, DEY=0x88,
+    CLC=0x18, SEC=0x38, PHA=0x48, PLA=0x68, PHP=0x08, PLP=0x28, ROR_A=0x6A, RTS=0x60,
+    BNE=0xD0, BEQ=0xF0, BCC=0x90, BCS=0xB0, BMI=0x30, BPL=0x10, JMP=0x4C, JSR=0x20
+};
 
-    asm_t a = { .buf = b8, .pos = 0, .base_addr = 0x8000u };
+/* ---- Game state and scratch --------------------------------------------- */
+#define G_SCROLL_X   0x02u    /* what the next frame will be drawn with */
+#define G_PAGEMAP    0x31u
+#define G_PAGETBL    0x33u
+#define G_BLKTBL     0x35u
+#define G_LASTPAGE_X 0x40u
+#define G_LASTPAGE_Y 0x41u
+#define G_ROOM       0x42u
+#define G_CAM_X      0x53u
+#define G_CAM_Y      0x55u
+#define G_BACKDROP   0xDEu
+#define G_ROWOFS     0x038Bu
 
-    static const uint8_t exit_code[] = {
-        0xA9, 0x00,       /* LDA #$00 (Bank 0) */
-        0x8D, 0x00, 0x80, /* STA $8000 */
-        0x4C, 0x70, 0xFF  /* JMP $FF70 (restore Y/X/A/P + JMP ($0452)) */
-    };
+/* Zero page $05-$14 is borrowed and put back; its copy lives in $068A-$0699.
+ * $0447-$044E holds the redraw key, $0454-$0456 the column range. The game never wrote a nonzero value to
+ * either range in a trace of the attract loop and all rooms. */
+#define ZP_FIRST 0x05u
+#define ZP_COUNT 16u
+#define RAM_ZPSAVE 0x068Au
+#define RAM_KEY    0x0447u    /* room, camY+1, top, camX+7, camX: low bytes without the low 3 bits */
+#define KEY_LEN    8u
+#define RAM_X0     0x0454u    /* first map column lo/hi, columns per row */
 
-    /* Copy exit_code to RAM_EXIT_TRAMP ($0447) */
-    a_ldx_i(&a, (uint8_t)(sizeof(exit_code) - 1u));
-    uint16_t cp1 = a_pc(&a);
-    a_b(&a, 0xBD); size_t tbl1_ref = a.pos; a_w(&a, 0);
-    a_b(&a, 0x9D); a_w(&a, RAM_EXIT_TRAMP);
-    a_b(&a, 0xCA);
-    size_t br_cp1 = a_br(&a, 0x10); a_patch_br(&a, br_cp1, cp1);
+#define PF_H      177u        /* native playfield lines: the game's split takes effect after line 176 */
+#define HUD_H     (240u - PF_H)
+#define SPR0_LINE 175u        /* where the game parks sprite 0 during live play */
+#define VIEW_H    280u        /* tall playfield lines (344 - HUD, less one line) */
+#define PAD_TOTAL (VIEW_H - PF_H)
+#define PAD_IDEAL 60u
+#define EXT_LINES 24u         /* one-page rooms: 256 map lines + 24 = 280 */
 
-    /* Pause guard: $0452/$0453 == $B543 -> preserve vertical mode untouched! */
-    a_lda_a(&a, 0x0452u); a_cmp_i(&a, 0x43u);
-    size_t br_not_p1 = a_br(&a, 0xD0);
-    a_lda_a(&a, 0x0453u); a_cmp_i(&a, 0xB5u);
-    size_t br_not_p2 = a_br(&a, 0xD0);
-    a_jmp(&a, RAM_EXIT_TRAMP);
-    a_patch_br(&a, br_not_p1, a_pc(&a));
-    a_patch_br(&a, br_not_p2, a_pc(&a));
+#define BG_CODE   0xFA00u     /* bank 8 */
+#define SPR_CODE  0x8000u     /* bank 9 */
+#define EXT_PTRS  0x85D8u     /* bank 8, over the copy of unused game code */
+#define EXT_LIMIT 0x88AFu
+#define BANK_EXIT 0xFF6Bu     /* LDA #n / STA $8000, next byte is $FF70 */
 
-    /* Live gameplay guard: $0452/$0453 == $BA66 AND $0700 == 175 */
-    a_lda_a(&a, 0x0452u); a_cmp_i(&a, 0x66u);
-    size_t br_off1 = a_br(&a, 0xD0);
-    a_lda_a(&a, 0x0453u); a_cmp_i(&a, 0xBAu);
-    size_t br_off2 = a_br(&a, 0xD0);
-    a_lda_a(&a, 0x0700u); a_cmp_i(&a, 175u);
-    size_t br_on = a_br(&a, 0xF0);
-    a_patch_br(&a, br_off1, a_pc(&a));
-    a_patch_br(&a, br_off2, a_pc(&a));
-    a_lda_i(&a, 0x00); a_sta_a(&a, 0x4100u);
-    a_jmp(&a, RAM_EXIT_TRAMP);
-    a_patch_br(&a, br_on, a_pc(&a));
+/* ---- Map expansion: which block continues the floor of a one-page room.
+ * Values follow what the original maps place under the same floor blocks in
+ * taller rooms; only 04, 10, 1B, 21 and 3E have no such example. */
+static int ext_block(int room, uint8_t above) {
+    switch (room) {
+        case 0x04: return 0x15;
+        case 0x05: case 0x06: case 0x07: case 0x0B: case 0x0D: case 0x0E: return 0x0F;
+        case 0x09: case 0x23: case 0x2B: case 0x2C: case 0x30: case 0x31:
+        case 0x32: case 0x33: case 0x36: case 0x38: case 0x3D: return 0x1C;
+        case 0x10: return (above == 0x3E) ? 0x00 : 0x0F;   /* keep the pit open */
+        case 0x15: case 0x16: return (above == 0x19) ? 0x1B : (above == 0x1D) ? 0x1F : 0x0F;
+        case 0x19: return 0x02;
+        case 0x1A: return 0x37;
+        case 0x1B: return 0x0F;
+        case 0x21: return 0x1C;
+        case 0x24: case 0x25: case 0x27: case 0x29: return 0x01;
+        case 0x3E: return 0x00;                             /* its lowest tile row only */
+        default:   return -1;
+    }
+}
 
-    /* Enter virtual coprocessor turbo window */
-    a_lda_i(&a, 1); a_sta_a(&a, 0x410Eu);
+static void emit_exit(uint8_t *bank, unsigned next_bank) {
+    bank[BANK_EXIT - 0x8000u + 0u] = LDA_I; bank[BANK_EXIT - 0x8000u + 1u] = (uint8_t)next_bank;
+    bank[BANK_EXIT - 0x8000u + 2u] = STA_A; bank[BANK_EXIT - 0x8000u + 3u] = 0x00;
+    bank[BANK_EXIT - 0x8000u + 4u] = 0x80;
+}
 
-    /* Configure nes_vert v3 registers (60 + 176 + 44 + 64 = 344) */
-    a_lda_i(&a, 60);   a_sta_a(&a, 0x4105u); /* VERT_PAD_TOP */
-    a_lda_i(&a, 44);   a_sta_a(&a, 0x4106u); /* VERT_PAD_BOT */
-    a_lda_i(&a, 1);    a_sta_a(&a, 0x4107u); /* VERT_HUD_MODE = bottom fixed */
-    a_lda_i(&a, 176);  a_sta_a(&a, 0x4108u); /* VERT_HUD_SPLIT */
-    a_lda_i(&a, 64);   a_sta_a(&a, 0x4109u); /* VERT_HUD_H */
-    a_lda_z(&a, 0xDE); a_sta_a(&a, 0x410Au); /* VERT_BG_COLOR from WRAM backdrop shadow */
-    a_lda_i(&a, 0x0F); a_sta_a(&a, 0x4100u); /* ENABLE | EXT_SPR | NO_FLICKER | EXT_BG */
-    a_lda_i(&a, 0x00); a_sta_a(&a, 0x4120u); /* EXT_SPR_CLEAR */
+/* Restore the borrowed zero page, leave turbo, return to bank 0. */
+static void emit_leave(asm_t *a, int loop) {
+    op1(a, LDX_I, ZP_COUNT - 1u);
+    L(a, loop); op2(a, LDA_AX, RAM_ZPSAVE); op1(a, STA_ZX, ZP_FIRST); op0(a, DEX); br(a, BPL, loop);
+    op1(a, LDA_I, 0); op2(a, STA_A, 0x410Eu);
+    op2(a, JMP, BANK_EXIT);
+}
 
-    /* Active nametable base high byte: $20 if ($00 & 1)==0 else $24 */
-    a_lda_z(&a, 0x00); a_and_i(&a, 1);
-    a_b(&a, 0x0A); a_b(&a, 0x0A); /* ASL x2 -> 0 or 4 */
-    a_b(&a, 0x18); a_adc_i(&a, 0x20);
-    a_sta_a(&a, RAM_NT_HI);
+static void build_bank8(uint8_t *b8, const uint8_t *b5, const uint8_t *b0) {
+    memcpy(b8, b5, 0x8000u);
+    memset(b8 + (BG_CODE - 0x8000u), 0xFF, 0x7F80u - (BG_CODE - 0x8000u));
+    memcpy(b8 + 0x7F80u, b0 + 0x7F80u, 0x80u);
+    /* landing pad for the bank 0 trampoline (its JMP is fetched from here) */
+    b8[0x7F5Fu] = JMP; b8[0x7F60u] = BG_CODE & 0xFFu; b8[0x7F61u] = BG_CODE >> 8;
+    emit_exit(b8, 0u);
 
-    /* Compute top_row = (scroll_y >> 3) % 30 */
-    a_lda_z(&a, 0x03);
-    a_b(&a, 0x4A); a_b(&a, 0x4A); a_b(&a, 0x4A); /* LSR x3 -> 0..31 */
-    a_cmp_i(&a, 30);
-    size_t br_m1 = a_br(&a, 0x90); /* BCC < 30 */
-    a_b(&a, 0x38); a_sbc_i(&a, 30);
-    a_patch_br(&a, br_m1, a_pc(&a));
-    a_sta_a(&a, RAM_TOP_BASE);
+    /* Expanded map row for every one-page room: word table by room, then ids */
+    unsigned p = EXT_PTRS + 0x3Fu * 2u;
+    for (int r = 0; r < 0x3F; r++) {
+        const uint8_t *rec = b5 + 0x08AFu + 6 * r;
+        unsigned grid = rec[0] | rec[1] << 8, tbl = rec[2] | rec[3] << 8, at = 0;
+        if (ext_block(r, 0) >= 0) {
+            at = p;
+            /* page grids are contiguous per room; width comes from the room header in bank 2 */
+            const uint8_t *b2 = b0 + 2u * 0x8000u;
+            unsigned h = b2[0x193Bu + (unsigned)r] | b2[0x197Au + (unsigned)r] << 8;
+            unsigned w = b2[h - 0x8000u] + 1u;
+            if (b2[h - 0x8000u + 1u] != 0) { fprintf(stderr, "INTERNAL: room %02X is not one page high\n", r); exit(2); }
+            for (unsigned x = 0; x < w; x++) {
+                unsigned pg = b5[grid - 0x8000u + x];
+                unsigned blk = b5[tbl - 0x8000u + pg * 2u] | b5[tbl - 0x8000u + pg * 2u + 1u] << 8;
+                for (unsigned i = 0; i < 8u; i++) {
+                    if (p >= EXT_LIMIT) { fprintf(stderr, "INTERNAL: map expansion table full\n"); exit(2); }
+                    b8[p++ - 0x8000u] = (uint8_t)ext_block(r, b5[blk - 0x8000u + 56u + i]);
+                }
+            }
+        }
+        b8[EXT_PTRS - 0x8000u + (unsigned)r * 2u] = (uint8_t)(at & 0xFFu);
+        b8[EXT_PTRS - 0x8000u + (unsigned)r * 2u + 1u] = (uint8_t)(at >> 8);
+    }
 
-    /* Ensure +1 VRAM increment during CIRAM reads */
-    a_lda_z(&a, 0x00); a_and_i(&a, 0xFB); a_sta_a(&a, 0x2000u);
+    /* zero page while running */
+    enum { BLK=0x05, PAGE=0x07, XL=0x09, XH=0x0A, YL=0x0B, YH=0x0C, ROWS=0x0D, BANDY=0x0E,
+           LEFT=0x0F, RING=0x10, PAL=0x11, YPAGE=0x12, TROW=0x13, BROW=0x14 };
+    /* before the rows are drawn the same bytes hold the key ($05-$0C) */
+    enum { K=0x05, K_CY=0x06, K_TY=0x08, K_CX=0x0A, K_X0=0x0C, PAD=0x0D };
+    enum { l_save, l_notpause, l_notlive, l_live, l_top0, l_topok, l_cmp, l_redraw, l_store,
+           l_sprites, l_pal2, l_palset, l_row, l_real, l_edgeon, l_block, l_tile, l_nowrap,
+           l_rowdone, l_extrow, l_getblk, l_rows, l_nextcol, l_yok, l_band2, l_shoprow, l_doneband, l_nocarry, l_extcol, l_quit };
+    asm_t as, *a = &as;
+    a_begin(a, b8, BG_CODE);
 
-    /* --- Forward jump to main band streaming body; helper sub follows --- */
-    size_t j_main = a.pos; a_jmp(&a, 0);
+    op1(a, LDA_I, 1); op2(a, STA_A, 0x410Eu);                 /* turbo: costs the game no vblank time */
 
-    /* Subroutine: stream_row
-     * Reads CIRAM row RAM_NT_ROW (0..29) + its attribute row into RAM_ROW_BUF / RAM_ATTR_BUF,
-     * then writes 32 tiles + exact 2-bit attribute quadrant to EXT_BG row RAM_BAND_Y. */
-    uint16_t sub_stream_row = a_pc(&a);
+    /* Pause ($B543): leave the picture as it is */
+    op2(a, LDA_A, 0x0452u); op1(a, CMP_I, 0x43u); br(a, BNE, l_notpause);
+    op2(a, LDA_A, 0x0453u); op1(a, CMP_I, 0xB5u); br(a, BNE, l_notpause);
+    op2(a, STA_A, 0x4120u);                                   /* the game hides its sprites too */
+    L(a, l_quit); op1(a, LDA_I, 0); op2(a, STA_A, 0x410Eu); op2(a, JMP, BANK_EXIT);
+    L(a, l_notpause);
+    /* Live play: handler $BA66 and sprite 0 parked at line 175 */
+    op2(a, LDA_A, 0x0452u); op1(a, CMP_I, 0x66u); br(a, BNE, l_notlive);
+    op2(a, LDA_A, 0x0453u); op1(a, CMP_I, 0xBAu); br(a, BNE, l_notlive);
+    op2(a, LDA_A, 0x0700u); op1(a, CMP_I, SPR0_LINE); br(a, BEQ, l_live);
+    L(a, l_notlive);
+    op1(a, LDA_I, 0); op2(a, STA_A, 0x4100u);
+    op1(a, LDA_I, 0xFF); op2(a, STA_A, RAM_KEY);              /* no such room: forces a redraw */
+    jp(a, JMP, l_quit);
 
-    /* Tile row address = (RAM_NT_HI << 8) + (RAM_NT_ROW * 32)
-     * High byte = RAM_NT_HI + (RAM_NT_ROW >> 3)
-     * Low byte  = (RAM_NT_ROW & 7) << 5 */
-    a_lda_a(&a, RAM_NT_ROW);
-    a_b(&a, 0x4A); a_b(&a, 0x4A); a_b(&a, 0x4A); /* LSR x3 */
-    a_b(&a, 0x18); a_b(&a, 0x6D); a_w(&a, RAM_NT_HI); /* ADC RAM_NT_HI */
-    a_sta_a(&a, RAM_ADDR_HI);
-    a_lda_a(&a, RAM_NT_ROW);
-    a_and_i(&a, 7);
-    a_b(&a, 0x0A); a_b(&a, 0x0A); a_b(&a, 0x0A); a_b(&a, 0x0A); a_b(&a, 0x0A); /* ASL x5 */
-    a_sta_a(&a, RAM_ADDR_LO);
+    L(a, l_live);
+    op1(a, LDX_I, ZP_COUNT - 1u);
+    L(a, l_save); op1(a, LDA_ZX, ZP_FIRST); op2(a, STA_AX, RAM_ZPSAVE); op0(a, DEX); br(a, BPL, l_save);
 
-    /* First read full 8-byte attribute row for RAM_NT_ROW */
-    a_lda_a(&a, RAM_NT_HI); a_b(&a, 0x18); a_adc_i(&a, 3);
-    a_sta_a(&a, RAM_COL_SAVE); /* temp attr_hi */
-    a_lda_a(&a, RAM_NT_ROW);
-    a_b(&a, 0x4A); a_b(&a, 0x4A); /* LSR x2 -> 0..7 */
-    a_b(&a, 0x0A); a_b(&a, 0x0A); a_b(&a, 0x0A); /* ASL x3 */
-    a_b(&a, 0x18); a_adc_i(&a, 0xC0);
-    a_sta_a(&a, RAM_ATTR_VAL); /* temp attr_lo */
+    /* Sprite 0 is only the split marker. The core needs its Y, not its pixels. */
+    op1(a, LDA_I, 0x60u); op2(a, STA_A, 0x0702u);             /* flipped, column 0 is empty */
+    op1(a, LDA_I, 0xFFu); op2(a, STA_A, 0x0703u);
 
-    a_lda_a(&a, 0x2002u);
-    a_lda_a(&a, RAM_COL_SAVE); a_sta_a(&a, 0x2006u);
-    a_lda_a(&a, RAM_ATTR_VAL); a_sta_a(&a, 0x2006u);
-    a_lda_a(&a, 0x2007u); /* dummy read */
-    a_ldx_i(&a, 0);
-    uint16_t lp_rda = a_pc(&a);
-    a_lda_a(&a, 0x2007u);
-    a_b(&a, 0x9D); a_w(&a, RAM_ATTR_BUF);
-    a_b(&a, 0xE8); a_cpx_i(&a, 8);
-    size_t br_rda = a_br(&a, 0xD0); a_patch_br(&a, br_rda, lp_rda);
+    /* top = line of the map shown at the top of the tall view
+     *     = clamp(camY - 60, 0, map height - 280) */
+    op1(a, LDA_Z, G_CAM_Y); op0(a, SEC); op1(a, SBC_I, PAD_IDEAL); op1(a, STA_Z, K_TY);
+    op1(a, LDA_Z, G_CAM_Y + 1u); op1(a, SBC_I, 0); op1(a, STA_Z, K_TY + 1u);
+    br(a, BCC, l_top0);
+    op1(a, LDY_Z, G_LASTPAGE_Y); br(a, BEQ, l_top0);          /* one page + 24 lines = 280: never scrolls */
+    op0(a, DEY); op1(a, STY_Z, PAD);                          /* limit = (pages-2):$E8 = pages*256 - 280 */
+    op1(a, LDA_I, 256u - EXT_LINES); op1(a, CMP_Z, K_TY);
+    op1(a, LDA_Z, PAD); op1(a, SBC_Z, K_TY + 1u); br(a, BCS, l_topok);
+    op1(a, LDA_I, 256u - EXT_LINES); op1(a, STA_Z, K_TY);
+    op1(a, LDA_Z, PAD); op1(a, STA_Z, K_TY + 1u);
+    jp(a, JMP, l_topok);
+    L(a, l_top0); op1(a, LDA_I, 0); op1(a, STA_Z, K_TY); op1(a, STA_Z, K_TY + 1u);
+    L(a, l_topok);
 
-    /* Stream 32 cols in 4 chunks of 8 bytes using RAM_ROW_BUF ($0454-$045B) */
-    a_lda_i(&a, 0); a_sta_a(&a, RAM_CHUNK_COL);
-    a_sta_a(&a, RAM_ROW_NZ);
-    uint16_t lp_chk = a_pc(&a);
+    /* the game picture sits (camY - top) lines down; the rest goes below it */
+    op1(a, LDA_Z, G_CAM_Y); op0(a, SEC); op1(a, SBC_Z, K_TY); op1(a, STA_Z, PAD); op2(a, STA_A, 0x4105u);
+    op1(a, LDA_I, PAD_TOTAL); op0(a, SEC); op1(a, SBC_Z, PAD); op2(a, STA_A, 0x4106u);
+    op1(a, LDA_I, 1);         op2(a, STA_A, 0x4107u);
+    op1(a, LDA_I, PF_H);      op2(a, STA_A, 0x4108u);
+    op1(a, LDA_I, HUD_H + 1u); op2(a, STA_A, 0x4109u);        /* one spare line keeps the total at 344 */
+    op1(a, LDA_Z, G_BACKDROP); op2(a, STA_A, 0x410Au);
+    op1(a, LDA_I, 0x0F);      op2(a, STA_A, 0x4100u);         /* on, extra sprites, no flicker, extra BG */
+    /* surface 2 first: cores before 3.0.2 take it for band 0, which is rewritten below */
+    op1(a, LDA_I, 2); op2(a, STA_A, 0x4110u);
+    op1(a, LDA_Z, G_SCROLL_X); op2(a, STA_A, 0x4115u);
+    op1(a, LDA_Z, K_TY); op1(a, AND_I, 7); op2(a, STA_A, 0x4116u);
+    op1(a, LDA_Z, G_ROOM); op1(a, CMP_I, 0x3Eu); br(a, BNE, l_edgeon);
+    op1(a, LDA_I, 4); op2(a, STA_A, 0x4117u);                 /* the shop never scrolls and mixes colour sets */
+    L(a, l_edgeon);
+    op1(a, LDA_I, 0); op2(a, STA_A, 0x4110u);
+    op1(a, LDA_Z, G_SCROLL_X); op2(a, STA_A, 0x4115u);
+    op1(a, LDA_Z, K_TY); op1(a, AND_I, 7); op2(a, STA_A, 0x4116u);
+    op1(a, LDA_I, 1); op2(a, STA_A, 0x4110u);
+    op1(a, LDA_Z, G_SCROLL_X); op2(a, STA_A, 0x4115u);
+    op1(a, LDA_Z, G_CAM_Y); op0(a, CLC); op1(a, ADC_I, PF_H & 7u); op1(a, AND_I, 7); op2(a, STA_A, 0x4116u);
 
-    /* Read 8 tiles starting at (RAM_ADDR_HI, RAM_ADDR_LO + RAM_CHUNK_COL) */
-    a_lda_a(&a, 0x2002u);
-    a_lda_a(&a, RAM_ADDR_HI); a_sta_a(&a, 0x2006u);
-    a_lda_a(&a, RAM_ADDR_LO); a_b(&a, 0x18); a_b(&a, 0x6D); a_w(&a, RAM_CHUNK_COL);
-    a_sta_a(&a, 0x2006u);
-    a_lda_a(&a, 0x2007u); /* dummy buffered read */
-    a_ldx_i(&a, 0);
-    uint16_t lp_rdt = a_pc(&a);
-    a_lda_a(&a, 0x2007u);
-    a_b(&a, 0x9D); a_w(&a, RAM_ROW_BUF);
-    a_cmp_i(&a, 0);
-    size_t br_tzero = a_br(&a, 0xF0);
-    a_b(&a, 0xEE); a_w(&a, RAM_ROW_NZ);
-    a_patch_br(&a, br_tzero, a_pc(&a));
-    a_b(&a, 0xE8); a_cpx_i(&a, 8);
-    size_t br_rdt = a_br(&a, 0xD0); a_patch_br(&a, br_rdt, lp_rdt);
+    /* tiles only change when the view crosses an 8-pixel line or the room changes */
+    op1(a, LDA_Z, G_ROOM);       op1(a, STA_Z, K);
+    op1(a, LDA_Z, G_CAM_Y); op0(a, CLC); op1(a, ADC_I, PF_H & 7u); op0(a, PHP); op1(a, AND_I, 0xF8); op1(a, STA_Z, K_CY);
+    op0(a, PLP); op1(a, LDA_Z, G_CAM_Y + 1u); op1(a, ADC_I, 0); op1(a, STA_Z, K_CY + 1u);
+    op1(a, LDA_Z, K_TY);         op1(a, AND_I, 0xF8); op1(a, STA_Z, K_TY);
+    op1(a, LDA_Z, G_CAM_X); op0(a, CLC); op1(a, ADC_I, 7); op0(a, PHP); op1(a, AND_I, 0xF8); op1(a, STA_Z, K_CX);
+    op0(a, PLP); op1(a, LDA_Z, G_CAM_X + 1u); op1(a, ADC_I, 0); op1(a, STA_Z, K_CX + 1u);
+    op1(a, LDA_Z, G_CAM_X);      op1(a, AND_I, 0xF8); op1(a, STA_Z, K_X0);
+    op1(a, LDX_I, KEY_LEN - 1u);
+    L(a, l_cmp); op1(a, LDA_ZX, K); op0(a, 0xDD); a_b(a, RAM_KEY & 0xFFu); a_b(a, RAM_KEY >> 8);
+    br(a, BNE, l_redraw); op0(a, DEX); br(a, BPL, l_cmp);
+    jp(a, JMP, l_sprites);
+    L(a, l_redraw);
+    op1(a, LDX_I, KEY_LEN - 1u);
+    L(a, l_store); op1(a, LDA_ZX, K); op2(a, STA_AX, RAM_KEY); op0(a, DEX); br(a, BPL, l_store);
 
-    /* Mask Ironsword's Sprite 0 anchor tile ($B8) at col 1 of row 22 (chunk 0) */
-    a_lda_a(&a, RAM_CHUNK_COL);
-    size_t br_nc0 = a_br(&a, 0xD0);
-    a_lda_a(&a, RAM_NT_ROW); a_cmp_i(&a, 22);
-    size_t br_nb8 = a_br(&a, 0xD0);
-    a_lda_a(&a, RAM_ROW_BUF + 1u); a_cmp_i(&a, 0xB8u);
-    size_t br_nb8b = a_br(&a, 0xD0);
-    a_lda_a(&a, RAM_ROW_BUF + 5u);
-    a_sta_a(&a, RAM_ROW_BUF + 1u);
-    a_patch_br(&a, br_nc0, a_pc(&a));
-    a_patch_br(&a, br_nb8, a_pc(&a));
-    a_patch_br(&a, br_nb8b, a_pc(&a));
+    /* first ring column: the first whole tile column, as the game does */
+    op1(a, LDA_Z, G_SCROLL_X); op0(a, CLC); op1(a, ADC_I, 7); op0(a, ROR_A); op0(a, LSR_A); op0(a, LSR_A);
+    op1(a, AND_I, 31); op1(a, STA_Z, RING);
 
-    /* Set EXT_BG cursor to (RAM_CHUNK_COL, RAM_BAND_Y) */
-    a_lda_a(&a, RAM_CHUNK_COL); a_sta_a(&a, 0x4111u);
-    a_lda_a(&a, RAM_BAND_Y);    a_sta_a(&a, 0x4112u);
+    op1(a, LDX_I, 0); op1(a, LDA_Z, G_ROOM); op1(a, CMP_I, 0x21u); br(a, BNE, l_palset); op0(a, INX);
+    L(a, l_palset); op1(a, STX_Z, PAL);
 
-    /* Write 8 cols with exact 2-bit attribute quadrant */
-    a_ldx_i(&a, 0);
-    uint16_t lp_wr = a_pc(&a);
-    a_stx_a(&a, RAM_COL_SAVE); /* local 0..7 */
-    a_b(&a, 0x8A); /* TXA */
-    a_b(&a, 0x18); a_b(&a, 0x6D); a_w(&a, RAM_CHUNK_COL); /* global col 0..31 */
-    a_b(&a, 0x4A); a_b(&a, 0x4A); /* LSR x2 -> attr idx 0..7 */
-    a_b(&a, 0xAA);
-    a_b(&a, 0xBD); a_w(&a, RAM_ATTR_BUF);
-    a_sta_a(&a, RAM_ATTR_VAL);
-    a_lda_a(&a, RAM_NT_ROW); a_and_i(&a, 2);
-    size_t br_s4 = a_br(&a, 0xF0);
-    a_lda_a(&a, RAM_ATTR_VAL);
-    a_b(&a, 0x4A); a_b(&a, 0x4A); a_b(&a, 0x4A); a_b(&a, 0x4A);
-    a_sta_a(&a, RAM_ATTR_VAL);
-    a_patch_br(&a, br_s4, a_pc(&a));
-    a_lda_a(&a, RAM_COL_SAVE); a_and_i(&a, 2);
-    size_t br_s2 = a_br(&a, 0xF0);
-    a_lda_a(&a, RAM_ATTR_VAL);
-    a_b(&a, 0x4A); a_b(&a, 0x4A);
-    a_sta_a(&a, RAM_ATTR_VAL);
-    a_patch_br(&a, br_s2, a_pc(&a));
-    a_lda_a(&a, RAM_ATTR_VAL); a_and_i(&a, 3);
-    a_sta_a(&a, 0x4114u); /* EXT_BG_ATTR */
-    a_ldx_a(&a, RAM_COL_SAVE);
-    a_b(&a, 0xBD); a_w(&a, RAM_ROW_BUF);
-    a_sta_a(&a, 0x4113u); /* EXT_BG_TILE (auto-inc X) */
-    a_b(&a, 0xE8); a_cpx_i(&a, 8);
-    size_t br_wr = a_br(&a, 0xD0); a_patch_br(&a, br_wr, lp_wr);
+    /* left edge column: 36 map rows from the top, one tile each */
+    op1(a, LDA_I, 2); op2(a, STA_A, 0x4110u);
+    op2(a, LDA_A, RAM_KEY + 7u); op2(a, STA_A, RAM_X0);
+    op1(a, LDA_Z, G_CAM_X + 1u); op2(a, STA_A, RAM_X0 + 1u);
+    op1(a, LDA_I, 1); op2(a, STA_A, RAM_X0 + 2u);
+    op1(a, LDA_I, 36); op1(a, STA_Z, ROWS);
+    op2(a, LDA_A, RAM_KEY + 3u); op1(a, STA_Z, YL); op2(a, LDA_A, RAM_KEY + 4u); op1(a, STA_Z, YH);
+    jp(a, JSR, l_rows);
+    op2(a, LDA_A, RAM_KEY + 5u); op2(a, STA_A, RAM_X0);
+    op2(a, LDA_A, RAM_KEY + 6u); op2(a, STA_A, RAM_X0 + 1u);
+    op1(a, LDA_I, 32); op2(a, STA_A, RAM_X0 + 2u);
 
-    /* Advance chunk by 8 up to 32 */
-    a_lda_a(&a, RAM_CHUNK_COL); a_b(&a, 0x18); a_adc_i(&a, 8);
-    a_sta_a(&a, RAM_CHUNK_COL);
-    a_cmp_i(&a, 32);
-    size_t br_chk_done = a_br(&a, 0xF0); a_jmp(&a, lp_chk); a_patch_br(&a, br_chk_done, a_pc(&a));
-    a_b(&a, 0x60); /* RTS */
+    /* band 0: map rows top>>3 .. (camY+1)>>3 */
+    op1(a, LDA_I, 0); op2(a, STA_A, 0x4110u);
+    op2(a, LDA_A, RAM_KEY + 1u); op0(a, SEC); op0(a, 0xED); a_b(a, (RAM_KEY + 3u) & 0xFFu); a_b(a, (RAM_KEY + 3u) >> 8);
+    op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op0(a, PHA);
+    op0(a, CLC); op1(a, ADC_I, 1); op1(a, STA_Z, ROWS);
+    op2(a, LDA_A, RAM_KEY + 3u); op1(a, STA_Z, YL); op2(a, LDA_A, RAM_KEY + 4u); op1(a, STA_Z, YH);
+    op1(a, LDA_Z, G_ROOM); op1(a, CMP_I, 0x3Eu); br(a, BNE, l_pal2);
+    op1(a, LDA_I, 2); op1(a, STA_Z, PAL);                     /* shop roof uses colour set 2 */
+    L(a, l_pal2);
+    jp(a, JSR, l_rows);
 
-    /* === Main band streaming body === */
-    uint16_t lbl_main = a_pc(&a);
-    b8[j_main + 1] = (uint8_t)(lbl_main & 0xFFu);
-    b8[j_main + 2] = (uint8_t)(lbl_main >> 8);
+    /* band 1: map rows (camY+177)>>3 .. (top>>3)+35, 14 rows less the difference */
+    op1(a, LDA_I, 1); op2(a, STA_A, 0x4110u);
+    op0(a, PLA); op1(a, STA_Z, ROWS); op1(a, LDA_I, 14); op0(a, SEC); op1(a, SBC_Z, ROWS); op1(a, STA_Z, ROWS);
+    op2(a, LDA_A, RAM_KEY + 1u); op0(a, CLC); op1(a, ADC_I, PF_H & 0xF8u); op1(a, STA_Z, YL);
+    op2(a, LDA_A, RAM_KEY + 2u); op1(a, ADC_I, 0); op1(a, STA_Z, YH);
+    op1(a, LDA_Z, PAL); br(a, BEQ, l_band2); op1(a, LDA_I, 1); op1(a, STA_Z, PAL);
+    L(a, l_band2); jp(a, JSR, l_rows);
 
-    /* ---------- BAND 0 (TOP, 60px -> up to 9 rows 0..8) ---------- */
-    a_lda_i(&a, 0);    a_sta_a(&a, 0x4110u); /* select band 0 */
-    a_lda_z(&a, 0x02); a_sta_a(&a, 0x4115u); /* fine_x = scroll_x */
+    /* go on in bank 9 at the same address */
+    L(a, l_sprites); op1(a, LDA_I, 9); op2(a, JMP, 0xFF50u);
+    b8[0x7F50u] = STA_A; b8[0x7F51u] = 0x00; b8[0x7F52u] = 0x80;
 
-    /* Shop ($3E) Opt B2: Flush HUD + 24px roof (36px black above, 24px real r00..r02 shingles) */
-    a_lda_z(&a, 0x42); a_cmp_i(&a, 0x3Eu);
-    size_t br_not_shop = a_br(&a, 0xD0);
-    a_lda_i(&a, 0x01); a_sta_a(&a, 0x4117u); /* clear Band 0 (rows 0..4 black) */
-    a_lda_i(&a, 4);    a_sta_a(&a, 0x4116u); /* fine_y = 4 -> dy=36..59 = rows 5..7 */
-    a_lda_i(&a, 0);    a_sta_a(&a, RAM_NT_ROW);
-    a_lda_i(&a, 5);    a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    a_lda_i(&a, 1);    a_sta_a(&a, RAM_NT_ROW);
-    a_lda_i(&a, 6);    a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    a_lda_i(&a, 2);    a_sta_a(&a, RAM_NT_ROW);
-    a_lda_i(&a, 7);    a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    size_t j_bot_shop = a.pos; a_jmp(&a, 0);
-    a_patch_br(&a, br_not_shop, a_pc(&a));
+    /* --- draw ROWS map rows starting at line YH:YL into the selected band --- */
+    L(a, l_rows); op1(a, LDA_I, 0); op1(a, STA_Z, BANDY);
+    L(a, l_row);
+    op2(a, LDA_A, RAM_X0); op1(a, STA_Z, XL); op2(a, LDA_A, RAM_X0 + 1u); op1(a, STA_Z, XH);
+    op2(a, LDA_A, RAM_X0 + 2u); op1(a, STA_Z, LEFT);
+    op1(a, LDX_Z, RING); op2(a, STX_A, 0x4111u);
+    op1(a, LDA_Z, BANDY); op2(a, STA_A, 0x4112u);
+    op1(a, LDA_Z, YL); op0(a, LSR_A); op1(a, AND_I, 0x0C); op1(a, STA_Z, TROW);
+    op1(a, LDA_Z, YL); op0(a, LSR_A); op0(a, LSR_A); op1(a, AND_I, 0x38); op1(a, STA_Z, BROW);
+    op1(a, LDY_Z, YH);
+    op1(a, LDA_Z, G_LASTPAGE_Y); op1(a, CMP_Z, YH); br(a, BCS, l_real); jp(a, JMP, l_extrow);
+    L(a, l_real);
+    op2(a, LDA_AY, G_ROWOFS); op1(a, STA_Z, YPAGE);
 
-    a_lda_z(&a, 0x03); /* scroll_y */
-    size_t br_top_sy = a_br(&a, 0xD0);
-    /* scroll_y == 0:
-     *  - Stage 1 ($00) night sky -> clear Band 0 cleanly.
-     *  - All other sy==0 rooms -> extrude CIRAM row 0 straight upward across Band 0 (rows 0..7).
-     *    (Repeating 4 rows r00..r03 duplicated curved arches, hanging ledges & stalactites;
-     *    extruding r00 only keeps solid ceilings & vertical stone walls like $2B/$2C continuous!) */
-    a_lda_i(&a, 0); a_sta_a(&a, 0x4116u); /* fine_y = 0 */
-    a_lda_z(&a, 0x42); a_cmp_i(&a, 0x00u);
-    size_t br_not_s1 = a_br(&a, 0xD0);
-    a_lda_i(&a, 0x01); a_sta_a(&a, 0x4117u); /* EXT_BG_CLEAR bit 0 (clean night sky) */
-    size_t j_bot_clear = a.pos; a_jmp(&a, 0);
-    a_patch_br(&a, br_not_s1, a_pc(&a));
-    a_lda_i(&a, 0); a_sta_a(&a, RAM_LOOP_Y);
-    uint16_t lp_t0 = a_pc(&a);
-    a_lda_i(&a, 0); a_sta_a(&a, RAM_NT_ROW); /* always extrude row 0 straight upward */
-    a_lda_a(&a, RAM_LOOP_Y); a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    a_b(&a, 0xEE); a_w(&a, RAM_LOOP_Y);
-    a_lda_a(&a, RAM_LOOP_Y); a_cmp_i(&a, 8);
-    size_t br_t0 = a_br(&a, 0xD0); a_patch_br(&a, br_t0, lp_t0);
-    size_t j_bot = a.pos; a_jmp(&a, 0);
+    L(a, l_nextcol);                                          /* new page */
+    op1(a, LDA_Z, YPAGE); op0(a, CLC); op1(a, ADC_Z, XH); op0(a, TAY);
+    op1(a, LDA_IY, G_PAGEMAP); op0(a, ASL_A); op0(a, TAY);
+    op1(a, LDA_IY, G_PAGETBL); op1(a, STA_Z, PAGE); op0(a, INY);
+    op1(a, LDA_IY, G_PAGETBL); op1(a, STA_Z, PAGE + 1u);
+    L(a, l_block);                                            /* new block */
+    op1(a, LDA_Z, XL); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A);
+    op0(a, CLC); op1(a, ADC_Z, BROW); op0(a, TAY);
+    L(a, l_getblk);
+    op1(a, LDA_IY, PAGE); op0(a, ASL_A); op0(a, TAY);
+    op1(a, LDA_IY, G_BLKTBL); op1(a, STA_Z, BLK); op0(a, INY);
+    op1(a, LDA_IY, G_BLKTBL); op1(a, STA_Z, BLK + 1u);
+    op1(a, LDA_Z, XL); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op1(a, AND_I, 3);
+    op1(a, ORA_Z, TROW); op0(a, TAY);
+    L(a, l_tile);
+    op1(a, LDA_Z, PAL); op2(a, STA_A, 0x4114u);
+    op1(a, LDA_IY, BLK); op2(a, STA_A, 0x4113u);
+    op0(a, INX); op1(a, CPX_I, 32); br(a, BNE, l_nowrap);
+    op1(a, LDX_I, 0); op1(a, LDA_Z, BANDY); op2(a, STA_A, 0x4112u); /* the cursor steps a row at column 31 */
+    L(a, l_nowrap);
+    op1(a, DEC_Z, LEFT); br(a, BEQ, l_rowdone);
+    op0(a, INY);
+    op1(a, LDA_Z, XL); op0(a, CLC); op1(a, ADC_I, 8); op1(a, STA_Z, XL); br(a, BCS, l_nocarry);
+    op1(a, AND_I, 31); br(a, BNE, l_tile);
+    op1(a, LDA_Z, BROW); br(a, BPL, l_block); br(a, BMI, l_extcol);
+    L(a, l_nocarry); op1(a, INC_Z, XH);
+    op1(a, LDA_Z, G_LASTPAGE_X); op1(a, CMP_Z, XH); br(a, BCC, l_rowdone); /* past the map's right edge, never visible */
+    op1(a, LDA_Z, BROW); br(a, BPL, l_nextcol); br(a, BMI, l_extcol);
 
-    /* scroll_y > 0: stream real ceiling rows with fine_y strictly in 0..7 (no core &7 wrap!).
-     * If (sy & 7) >= 4: start = top_row + 23, fine_y = (sy & 7) - 4.
-     * Else:             start = top_row + 22, fine_y = (sy & 7) + 4. */
-    a_patch_br(&a, br_top_sy, a_pc(&a));
-    a_lda_z(&a, 0x03); a_and_i(&a, 7);
-    a_cmp_i(&a, 4);
-    size_t br_lt4 = a_br(&a, 0x90); /* BCC < 4 */
-    a_b(&a, 0x38); a_sbc_i(&a, 4);
-    a_sta_a(&a, 0x4116u);
-    a_lda_a(&a, RAM_TOP_BASE); a_b(&a, 0x18); a_adc_i(&a, 23);
-    size_t j_st = a.pos; a_jmp(&a, 0);
-    a_patch_br(&a, br_lt4, a_pc(&a));
-    a_b(&a, 0x18); a_adc_i(&a, 4);
-    a_sta_a(&a, 0x4116u);
-    a_lda_a(&a, RAM_TOP_BASE); a_b(&a, 0x18); a_adc_i(&a, 22);
-    uint16_t lbl_st = a_pc(&a);
-    b8[j_st + 1] = (uint8_t)(lbl_st & 0xFFu); b8[j_st + 2] = (uint8_t)(lbl_st >> 8);
-    a_sta_a(&a, RAM_ATTR_SHIFT);
-    a_lda_i(&a, 0); a_sta_a(&a, RAM_LOOP_Y);
-    uint16_t lp_ts = a_pc(&a);
-    a_lda_a(&a, RAM_ATTR_SHIFT);
-    a_b(&a, 0x18); a_b(&a, 0x6D); a_w(&a, RAM_LOOP_Y);
-    a_cmp_i(&a, 30);
-    size_t br_tw1 = a_br(&a, 0x90);
-    a_b(&a, 0x38); a_sbc_i(&a, 30);
-    a_patch_br(&a, br_tw1, a_pc(&a));
-    a_cmp_i(&a, 30);
-    size_t br_tw2 = a_br(&a, 0x90);
-    a_b(&a, 0x38); a_sbc_i(&a, 30);
-    a_patch_br(&a, br_tw2, a_pc(&a));
-    a_sta_a(&a, RAM_NT_ROW);
-    a_lda_a(&a, RAM_LOOP_Y); a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    a_b(&a, 0xEE); a_w(&a, RAM_LOOP_Y);
-    a_lda_a(&a, RAM_LOOP_Y); a_cmp_i(&a, 9);
-    size_t br_ts = a_br(&a, 0xD0); a_patch_br(&a, br_ts, lp_ts);
+    L(a, l_rowdone);
+    op1(a, INC_Z, BANDY);
+    op1(a, LDA_Z, YL); op0(a, CLC); op1(a, ADC_I, 8); op1(a, STA_Z, YL); br(a, BCC, l_yok); op1(a, INC_Z, YH);
+    L(a, l_yok); op1(a, DEC_Z, ROWS); br(a, BEQ, l_doneband); jp(a, JMP, l_row);
+    L(a, l_doneband); op0(a, RTS);
 
-    /* ---------- BAND 1 (BOTTOM, 44px -> 6 rows 0..5) ---------- */
-    uint16_t lbl_bot = a_pc(&a);
-    b8[j_bot + 1] = (uint8_t)(lbl_bot & 0xFFu);
-    b8[j_bot + 2] = (uint8_t)(lbl_bot >> 8);
-    b8[j_bot_clear + 1] = (uint8_t)(lbl_bot & 0xFFu);
-    b8[j_bot_clear + 2] = (uint8_t)(lbl_bot >> 8);
-    b8[j_bot_shop + 1] = (uint8_t)(lbl_bot & 0xFFu);
-    b8[j_bot_shop + 2] = (uint8_t)(lbl_bot >> 8);
+    /* below a one-page room: the expansion row (BROW = $80 marks it) */
+    L(a, l_extrow);
+    op1(a, LDA_I, 0x80); op1(a, STA_Z, BROW);
+    op1(a, LDA_Z, G_ROOM); op1(a, CMP_I, 0x3Eu); br(a, BNE, l_shoprow);
+    op1(a, LDA_I, 0x0C); op1(a, STA_Z, TROW);
+    L(a, l_shoprow);
+    L(a, l_extcol);
+    op1(a, LDA_Z, G_ROOM); op0(a, ASL_A); op0(a, TAY);
+    op2(a, LDA_AY, EXT_PTRS); op1(a, STA_Z, PAGE); op2(a, LDA_AY, EXT_PTRS + 1u); br(a, BEQ, l_doneband); /* taller room: spare row, never visible */
+    op1(a, STA_Z, PAGE + 1u);
+    op1(a, LDA_Z, XL); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op0(a, LSR_A); op1(a, STA_Z, YPAGE);
+    op1(a, LDA_Z, XH); op0(a, ASL_A); op0(a, ASL_A); op0(a, ASL_A); op1(a, ORA_Z, YPAGE); op0(a, TAY);
+    jp(a, JMP, l_getblk);
+    a_end(a);
+    if (a->pc > 0xFF50u) { fprintf(stderr, "INTERNAL: bank 8 code too long\n"); exit(2); }
+    printf("  Background runtime: %u bytes in bank 8, map expansion data %u bytes\n", a->pc - BG_CODE, p - EXT_PTRS);
+}
 
-    a_lda_i(&a, 1);    a_sta_a(&a, 0x4110u); /* select band 1 */
-    a_lda_z(&a, 0x02); a_sta_a(&a, 0x4115u); /* fine_x = scroll_x */
-    a_lda_z(&a, 0x03); a_and_i(&a, 7); a_sta_a(&a, 0x4116u); /* fine_y = scroll_y & 7 */
+/* Sprite parts the game drops because they fall outside its own 8-bit picture:
+ * everything above line 0 and below line 246. Same tables and tests as the
+ * game's draw loop at bank 1 $83E3/$867E. */
+static void build_bank9(uint8_t *b9, const uint8_t *b1, const uint8_t *b0) {
+    memcpy(b9, b1, 0x8000u);
+    memcpy(b9 + 0x7F80u, b0 + 0x7F80u, 0x80u);
+    emit_exit(b9, 0u);
+    b9[0x7F53u] = JMP; b9[0x7F54u] = SPR_CODE & 0xFFu; b9[0x7F55u] = SPR_CODE >> 8;
 
-    a_lda_i(&a, 0); a_sta_a(&a, RAM_LOOP_Y);
-    uint16_t lp_b = a_pc(&a);
-    a_lda_a(&a, RAM_TOP_BASE);
-    a_b(&a, 0x18); a_adc_i(&a, 22);
-    a_b(&a, 0x18); a_b(&a, 0x6D); a_w(&a, RAM_LOOP_Y);
-    a_cmp_i(&a, 30);
-    size_t br_bw1 = a_br(&a, 0x90);
-    a_b(&a, 0x38); a_sbc_i(&a, 30);
-    a_patch_br(&a, br_bw1, a_pc(&a));
-    a_cmp_i(&a, 30);
-    size_t br_bw2 = a_br(&a, 0x90);
-    a_b(&a, 0x38); a_sbc_i(&a, 30);
-    a_patch_br(&a, br_bw2, a_pc(&a));
-    a_sta_a(&a, RAM_NT_ROW);
-    a_lda_a(&a, RAM_LOOP_Y); a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    /* When sy==0, CIRAM rows 24..27 were hidden behind the HUD in the original game
-     * (causing black stripes in $2B/$2C and floor notches in $21/$3C). Extrude the real
-     * bottom floor row (r23) straight down across Band 1 rows 2..5 for clean continuity! */
-    a_lda_z(&a, 0x03);
-    size_t br_b_skip = a_br(&a, 0xD0);
-    a_lda_a(&a, RAM_LOOP_Y); a_cmp_i(&a, 2);
-    size_t br_b_skip2 = a_br(&a, 0x90);
-    a_lda_i(&a, 23);
-    a_sta_a(&a, RAM_NT_ROW);
-    a_lda_a(&a, RAM_LOOP_Y); a_sta_a(&a, RAM_BAND_Y);
-    a_jsr(&a, sub_stream_row);
-    a_patch_br(&a, br_b_skip, a_pc(&a));
-    a_patch_br(&a, br_b_skip2, a_pc(&a));
-    a_b(&a, 0xEE); a_w(&a, RAM_LOOP_Y);
-    a_lda_a(&a, RAM_LOOP_Y); a_cmp_i(&a, 6);
-    size_t br_b = a_br(&a, 0xD0); a_patch_br(&a, br_b, lp_b);
+    enum { XB=0x05, YB=0x07, PTR=0x09, CNT=0x0B, FLIP=0x0C, SLOT=0x0D, OUTX=0x0E, OUTY=0x0F, OUTYH=0x10, SEEN=0x11, EXTRA=0x12 };
+    enum { s_slot, s_next, s_xok, s_x1, s_y1, s_yok, s_vis, s_noflip, s_t0, s_t3, s_tB, s_tneg, s_have,
+           s_part, s_dxneg, s_dxpos, s_skip3, s_dyneg, s_emit, s_cont, s_done, s_leave, s_noinv, s_ccneg, s_ccdone, s_notplayer, s_next2, s_go, s_frame, s_dummy, s_nodummy };
+    asm_t as, *a = &as;
+    a_begin(a, b9, SPR_CODE);
+    op2(a, STA_A, 0x4120u);                                   /* clear the queue */
+    /* Room 10 stacks eight dummy sprites at X=0 to hit the console's 8-per-line
+     * limit. A TV never shows them (left 8 pixels are blanked), so drop them. */
+    op1(a, LDA_Z, G_ROOM); op1(a, CMP_I, 0x10u); br(a, BNE, s_nodummy);
+    op2(a, LDA_A, 0x0707u); op2(a, 0x0D, 0x070Bu); op2(a, 0x0D, 0x0723u); br(a, BNE, s_nodummy); /* ORA abs */
+    op1(a, LDA_I, 0xF8u); op1(a, LDX_I, 0x1Cu);
+    L(a, s_dummy); op2(a, STA_AX, 0x0704u); op0(a, DEX); op0(a, DEX); op0(a, DEX); op0(a, DEX); br(a, BPL, s_dummy);
+    L(a, s_nodummy);
+    op1(a, LDY_I, 18); op1(a, STY_Z, SLOT);
+    L(a, s_slot);
+    op1(a, LDY_Z, SLOT);
+    op2(a, LDA_AY, 0x02BEu); br(a, BNE, s_go); L(a, s_next2); jp(a, JMP, s_next);
+    L(a, s_go);
+    op2(a, LDA_AY, 0x0213u); op0(a, SEC); op1(a, SBC_Z, G_CAM_X); op1(a, STA_Z, XB);
+    op2(a, LDA_AY, 0x0226u); op1(a, SBC_Z, G_CAM_X + 1u); op1(a, STA_Z, XB + 1u);
+    br(a, BEQ, s_xok); op1(a, CMP_I, 1); br(a, BEQ, s_x1); op1(a, CMP_I, 0xFF); br(a, BNE, s_next2);
+    op1(a, LDA_Z, XB); op1(a, CMP_I, 0xC0); br(a, BCC, s_next2); br(a, BCS, s_xok);
+    L(a, s_x1); op1(a, LDA_Z, XB); op1(a, CMP_I, 0x40); br(a, BCS, s_next2);
+    L(a, s_xok);
+    op2(a, LDA_AY, 0x024Cu); op0(a, SEC); op1(a, SBC_Z, G_CAM_Y); op1(a, STA_Z, YB);
+    op2(a, LDA_AY, 0x025Fu); op1(a, SBC_Z, G_CAM_Y + 1u); op1(a, STA_Z, YB + 1u);
+    /* SEEN: did the game itself draw this one? */
+    op1(a, LDX_I, 1); op1(a, LDA_Z, YB + 1u); br(a, BEQ, s_yok);
+    op1(a, CMP_I, 1); br(a, BEQ, s_y1); op1(a, CMP_I, 0xFF); br(a, BNE, s_next2);
+    op1(a, LDA_Z, YB); op1(a, CMP_I, 0xC0); br(a, BCS, s_yok);
+    op1(a, CMP_I, 0x60); br(a, BCC, s_next2); br(a, BCS, s_vis); /* more than 160 lines above */
+    L(a, s_y1); op1(a, LDA_Z, YB); op1(a, CMP_I, 0x60); br(a, BCS, s_next2);
+    L(a, s_vis); op0(a, DEX);
+    L(a, s_yok); op1(a, STX_Z, SEEN);
 
-    /* Restore PPU scroll latch & PPUCTRL safely */
-    a_lda_a(&a, 0x2002u);
-    a_lda_i(&a, 0x20); a_sta_a(&a, 0x2006u);
-    a_lda_i(&a, 0x00); a_sta_a(&a, 0x2006u);
-    a_lda_z(&a, 0x02); a_sta_a(&a, 0x2005u);
-    a_lda_z(&a, 0x03); a_sta_a(&a, 0x2005u);
-    a_lda_z(&a, 0x00); a_sta_a(&a, 0x2000u);
+    op1(a, LDX_I, 0); op2(a, LDA_AY, 0x02D1u); op0(a, LSR_A); br(a, BCC, s_noflip); op1(a, LDX_I, 0x40);
+    L(a, s_noflip); op1(a, STX_Z, FLIP);
+    op1(a, LDX_I, 0); op0(a, TYA); br(a, BNE, s_notplayer);
+    /* player: bobbing offset $CC, blink bits $F5 */
+    op1(a, LDA_Z, 0xCC); br(a, BPL, s_ccneg); op1(a, DEC_Z, YB + 1u);
+    L(a, s_ccneg); op0(a, CLC); op1(a, ADC_Z, YB); op1(a, STA_Z, YB); br(a, BCC, s_ccdone); op1(a, INC_Z, YB + 1u);
+    L(a, s_ccdone); op1(a, LDX_Z, 0xF5);
+    L(a, s_notplayer); op1(a, STX_Z, EXTRA);
 
-    /* Exit virtual coprocessor turbo window */
-    a_lda_i(&a, 0); a_sta_a(&a, 0x410Eu);
+    op2(a, LDA_AY, 0x030Au); op1(a, CMP_I, 0xFF); br(a, BNE, s_frame); jp(a, JMP, s_next); L(a, s_frame); op0(a, TAX);
+    op0(a, TYA); br(a, BEQ, s_t0); op1(a, CMP_I, 3); br(a, BCC, s_t3); op1(a, CMP_I, 0x0B); br(a, BCC, s_tB);
+    op1(a, LDY_Z, G_ROOM); op2(a, LDA_AY, 0x8A8Cu); br(a, BEQ, s_t0); br(a, BMI, s_tneg);
+    op2(a, LDA_AX, 0xAC17u); op0(a, TAY); op2(a, LDA_AX, 0xAB3Bu); jp(a, JMP, s_have);
+    L(a, s_tneg); op2(a, LDA_AX, 0xADF0u); op0(a, TAY); op2(a, LDA_AX, 0xACF3u); jp(a, JMP, s_have);
+    L(a, s_t0);   op2(a, LDA_AX, 0xAA3Cu); op0(a, TAY); op2(a, LDA_AX, 0xA93Du); jp(a, JMP, s_have);
+    L(a, s_t3);   op2(a, LDA_AX, 0xB142u); op0(a, TAY); op2(a, LDA_AX, 0xB113u); jp(a, JMP, s_have);
+    L(a, s_tB);   op2(a, LDA_AX, 0xAFBFu); op0(a, TAY); op2(a, LDA_AX, 0xAEEDu);
+    L(a, s_have); op1(a, STA_Z, PTR); op1(a, STY_Z, PTR + 1u);
 
-    a_jmp(&a, RAM_EXIT_TRAMP);
+    op1(a, LDY_I, 0); op1(a, LDA_IY, PTR); br(a, BEQ, s_next); op1(a, STA_Z, CNT);
+    L(a, s_part);
+    op0(a, INY); op1(a, LDA_IY, PTR);                         /* dx */
+    op1(a, LDX_Z, FLIP); br(a, BEQ, s_noinv); op1(a, EOR_I, 0xFF); op0(a, CLC); op1(a, ADC_I, 1);
+    L(a, s_noinv);
+    op1(a, LDX_I, 0); op1(a, CMP_I, 0); br(a, BPL, s_dxpos); op0(a, DEX);
+    L(a, s_dxpos); op0(a, CLC); op1(a, ADC_Z, XB); op1(a, STA_Z, OUTX); op0(a, TXA); op1(a, ADC_Z, XB + 1u);
+    br(a, BNE, s_skip3);
+    op0(a, INY); op1(a, LDX_I, 0); op1(a, LDA_IY, PTR); br(a, BPL, s_dyneg); op0(a, DEX);   /* dy */
+    L(a, s_dyneg); op0(a, CLC); op1(a, ADC_Z, YB); op1(a, STA_Z, OUTY); op0(a, TXA); op1(a, ADC_Z, YB + 1u); op1(a, STA_Z, OUTYH);
+    br(a, BNE, s_emit);                                       /* off the game's picture */
+    op1(a, LDA_Z, SEEN); br(a, BEQ, s_emit);
+    op1(a, LDA_Z, OUTY); op1(a, CMP_I, 247); br(a, BCS, s_emit);
+    op0(a, INY); op0(a, INY); jp(a, JMP, s_cont);
+    L(a, s_emit);
+    op1(a, LDA_Z, OUTX); op2(a, STA_A, 0x4121u);
+    op1(a, LDA_Z, OUTY); op0(a, CLC); op1(a, ADC_I, 1); op2(a, STA_A, 0x4122u); /* hardware sprites show one line lower */
+    op1(a, LDA_Z, OUTYH); op1(a, ADC_I, 0); op2(a, STA_A, 0x4123u);
+    op0(a, INY); op1(a, LDA_IY, PTR); op2(a, STA_A, 0x4124u);
+    op0(a, INY); op1(a, LDA_IY, PTR); op1(a, EOR_Z, FLIP); op1(a, ORA_Z, EXTRA); op2(a, STA_A, 0x4125u);
+    jp(a, JMP, s_cont);
+    L(a, s_skip3); op0(a, INY); op0(a, INY); op0(a, INY);
+    L(a, s_cont); op1(a, DEC_Z, CNT); br(a, BNE, s_part);
 
-    /* Emit exit_code table and patch reference */
-    uint16_t tbl1_addr = a_pc(&a);
-    b8[tbl1_ref]     = (uint8_t)(tbl1_addr & 0xFFu);
-    b8[tbl1_ref + 1] = (uint8_t)(tbl1_addr >> 8);
-    for (size_t i = 0; i < sizeof(exit_code); i++) a_b(&a, exit_code[i]);
-
-    printf("  Bank 8 runtime: %zu bytes at $8000..$%04X\n", a.pos, a_pc(&a) - 1u);
+    L(a, s_next); op1(a, DEC_Z, SLOT); br(a, BMI, s_leave); jp(a, JMP, s_slot);
+    L(a, s_leave); emit_leave(a, s_done);
+    a_end(a);
+    if (a->pc > 0x8A8Cu) { fprintf(stderr, "INTERNAL: bank 9 code too long\n"); exit(2); }
+    printf("  Sprite runtime: %u bytes in bank 9\n", a->pc - SPR_CODE);
 }
 
 static void make_default_out_path(const char *in_path, char *out, size_t out_sz) {
@@ -517,8 +562,10 @@ int main(int argc, char **argv) {
 
     uint8_t *b0 = out + 16u + 0u * 0x8000u;
     uint8_t *b8 = out + 16u + 8u * 0x8000u;
+    uint8_t *b9 = out + 16u + 9u * 0x8000u;
 
-    build_bank8_code(b8, b0 + 0x7F80u);
+    build_bank8(b8, out + 16u + 5u * 0x8000u, b0);
+    build_bank9(b9, out + 16u + 1u * 0x8000u, b0);
 
     /* Bank 0 NMI trampoline: $FFE3 JMP ($0452) -> JMP $FF54 */
     b0[0x7FE3u] = 0x4C; b0[0x7FE4u] = 0x54; b0[0x7FE5u] = 0xFF;
@@ -529,10 +576,9 @@ int main(int argc, char **argv) {
         0x98, 0x48,             /* TYA; PHA */
         0xA9, 0x08,             /* LDA #$08 (Bank 8) */
         0x8D, 0x00, 0x80,       /* STA $8000 */
-        0x4C, 0x00, 0x80        /* JMP $8000 */
+        0x4C, 0x00, 0xFA        /* (bank 8 has the JMP at this address) */
     };
     memcpy(b0 + 0x7F54u, b0_enter, sizeof(b0_enter));
-    b8[0x7F5Fu] = 0x4C; b8[0x7F60u] = 0x00; b8[0x7F61u] = 0x80;
     static const uint8_t b0_exit[] = {
         0x68, 0xA8,             /* PLA; TAY */
         0x68, 0xAA,             /* PLA; TAX */
@@ -541,6 +587,12 @@ int main(int argc, char **argv) {
         0x6C, 0x52, 0x04        /* JMP ($0452) */
     };
     memcpy(b0 + 0x7F70u, b0_exit, sizeof(b0_exit));
+
+    /* The game swaps tile $B8 into the picture every frame as the pixel that sprite 0
+     * hits. The core tests sprite 0 by line only, so keep the real tile there:
+     * bank 0 $8CD6 LDA #$B8 -> LDA $3F (the tile it just read). */
+    if (b0[0x0CD6u] != 0xA9 || b0[0x0CD7u] != 0xB8) { fprintf(stderr, "INTERNAL: marker code not found\n"); return 1; }
+    b0[0x0CD6u] = 0xA5; b0[0x0CD7u] = 0x3F;
 
     /* Append 64-byte NESV v3 trailer */
     uint8_t *ftr = out + 16u + IS_DST_PRG_SIZE;
