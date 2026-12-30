@@ -1,6 +1,9 @@
-/* ironsword_transform v2.0.1 - Standalone ROM transformer for
+/* ironsword_transform v2.0.2 - Standalone ROM transformer for
  * Ironsword: Wizards & Warriors II (USA) -> nes_vert v3.
  * Zero copyrighted ROM bytes are embedded in this source file.
+ *
+ * 2.0.2 makes exactly the same ROM as 2.0.1. New: with no file name it looks for
+ * the game next to itself, and its messages say what to do.
  *
  * v2: the extra picture above and below the playfield is decoded from the
  * game's own room maps. v1.x copied it out of video memory (CIRAM), which only
@@ -22,7 +25,13 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
+#include <dirent.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "sha1.h"
+
+#define VERSION "2.0.2"
 
 #define IS_SRC_PRG_SIZE   (256u * 1024u)
 #define IS_DST_PRG_SIZE   (512u * 1024u)
@@ -494,57 +503,79 @@ static void build_bank9(uint8_t *b9, const uint8_t *b1, const uint8_t *b0) {
     printf("  Sprite runtime: %u bytes in bank 9\n", a->pc - SPR_CODE);
 }
 
-static void make_default_out_path(const char *in_path, char *out, size_t out_sz) {
-    const char *dot = strrchr(in_path, '.');
-    const char *sep = strrchr(in_path, '/');
-    if (dot && (!sep || dot > sep)) {
-        size_t stem = (size_t)(dot - in_path);
-        if (stem + 16 < out_sz) {
-            memcpy(out, in_path, stem);
-            snprintf(out + stem, out_sz - stem, " (Vert)%s", dot);
-            return;
-        }
-    }
-    snprintf(out, out_sz, "%s.vert.nes", in_path);
+/* position of the last folder separator, or NULL */
+static const char *last_sep(const char *path) {
+    const char *sep = strrchr(path, '/');
+#ifdef _WIN32
+    const char *b = strrchr(path, '\\');
+    if (b && (!sep || b > sep)) sep = b;
+#endif
+    return sep;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-        printf("ironsword_transform - Ironsword: W&W2 (USA) -> nes_vert v3 ROM Transformer\n");
-        printf("Usage: ironsword_transform <input.nes> [output.nes]\n");
-        return (argc < 2) ? 2 : 0;
+static void make_default_out_path(const char *in_path, char *out, size_t out_sz) {
+    const char *dot = strrchr(in_path, '.'), *sep = last_sep(in_path);
+    size_t stem = (dot && (!sep || dot > sep)) ? (size_t)(dot - in_path) : strlen(in_path);
+    snprintf(out, out_sz, "%.*s (Vert).nes", (int)stem, in_path);
+}
+
+/* the one game this program knows? (iNES header of any kind + exact PRG) */
+static bool is_the_game(const uint8_t *buf, size_t len, char *sha1_hex) {
+    uint8_t digest[20];
+    sha1_hex[0] = 0;
+    if (len < 16u + IS_SRC_PRG_SIZE || memcmp(buf, "NES\x1A", 4) != 0) return false;
+    ww_sha1(buf + 16u, IS_SRC_PRG_SIZE, digest);
+    ww_sha1_hex(digest, sha1_hex);
+    return strcmp(sha1_hex, IS_SRC_SHA1) == 0;
+}
+
+/* look through the .nes files in the program's own folder */
+static bool find_game(const char *self, char *found, size_t found_sz) {
+    const char *sep = last_sep(self);
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%.*s", sep ? (int)(sep - self) + 1 : 2, sep ? self : "./");
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    bool ok = false;
+    for (struct dirent *e; !ok && (e = readdir(d)) != NULL; ) {
+        size_t n = strlen(e->d_name), len = 0;
+        char hex[41];
+        if (n < 5 || e->d_name[0] == '.' || (strcmp(e->d_name + n - 4, ".nes") != 0 && strcmp(e->d_name + n - 4, ".NES") != 0)) continue;
+        if (snprintf(found, found_sz, "%s%s", dir, e->d_name) >= (int)found_sz) continue;
+        uint8_t *buf = read_file(found, &len);
+        /* 256KB only: skips files this program made, which hold the same first 256KB */
+        ok = buf && len < 16u + IS_SRC_PRG_SIZE + 1024u && is_the_game(buf, len, hex);
+        free(buf);
     }
+    closedir(d);
+    return ok;
+}
 
-    const char *in_path = argv[1];
-    char default_out[1024];
-    const char *out_path = (argc >= 3) ? argv[2] : (make_default_out_path(in_path, default_out, sizeof(default_out)), default_out);
-
+static int convert(const char *in_path, const char *out_path) {
     size_t in_len = 0;
     uint8_t *in_buf = read_file(in_path, &in_len);
     if (!in_buf) { fprintf(stderr, "ERROR: cannot read %s\n", in_path); return 1; }
 
-    if (in_len < 16u + IS_SRC_PRG_SIZE ||
-        in_buf[0] != 'N' || in_buf[1] != 'E' || in_buf[2] != 'S' || in_buf[3] != 0x1A) {
-        fprintf(stderr, "REJECTED: not a valid 256KB iNES ROM\n");
-        free(in_buf); return 1;
-    }
-    uint8_t mapper = (uint8_t)((in_buf[6] >> 4) | (in_buf[7] & 0xF0u));
-    if (mapper != 7u || in_buf[4] != 16u || in_buf[5] != 0u) {
-        fprintf(stderr, "REJECTED: expected Mapper 7 (AxROM), 256KB PRG, CHR-RAM\n");
-        free(in_buf); return 1;
-    }
-
-    uint8_t digest[20];
     char sha1_hex[41];
-    ww_sha1(in_buf + 16u, IS_SRC_PRG_SIZE, digest);
-    ww_sha1_hex(digest, sha1_hex);
-    if (strcmp(sha1_hex, IS_SRC_SHA1) != 0) {
-        fprintf(stderr, "REJECTED: SHA-1 mismatch (got %s)\n", sha1_hex);
+    if (in_len > 4 && memcmp(in_buf, "PK\x03\x04", 4) == 0) {
+        fprintf(stderr, "This is a zip file. Unzip it first and use the .nes file inside.\n");
         free(in_buf); return 1;
     }
+    if (in_len == 16u + IS_DST_PRG_SIZE + NESV3_FOOTER_SIZE && memcmp(in_buf + 16u + IS_DST_PRG_SIZE, "NESV", 4) == 0) {
+        fprintf(stderr, "This file is already the upright version. Use the original game file.\n");
+        free(in_buf); return 1;
+    }
+    if (!is_the_game(in_buf, in_len, sha1_hex)) {
+        fprintf(stderr, "This is not the game file this program needs:\n"
+                        "  Ironsword: Wizards & Warriors II, USA version, unmodified, .nes format\n"
+                        "  (SHA-1 without the 16-byte header: " IS_SRC_SHA1 ")\n");
+        if (sha1_hex[0]) fprintf(stderr, "  (this file has:                    %s)\n", sha1_hex);
+        free(in_buf); return 1;
+    }
+    uint8_t digest[20];
+    ww_sha1(in_buf + 16u, IS_SRC_PRG_SIZE, digest);
 
-    printf("TRANSFORMING Ironsword: W&W2 (USA) -> nes_vert v3\n");
-    printf("  Source SHA-1: %s (EXACT MATCH)\n", sha1_hex);
+    printf("Found the game: %s\n", in_path);
 
     size_t out_len = 16u + IS_DST_PRG_SIZE + NESV3_FOOTER_SIZE;
     uint8_t *out = (uint8_t *)malloc(out_len);
@@ -611,6 +642,34 @@ int main(int argc, char **argv) {
     free(out);
     if (!ok) { fprintf(stderr, "ERROR: failed writing %s\n", out_path); return 1; }
 
-    printf("  Output:       %s (%zu bytes, 512KB AxROM + NESV v3 trailer)\n", out_path, out_len);
+    printf("Done. The upright game is:\n  %s\n", out_path);
     return 0;
+}
+
+static int run(int argc, char **argv) {
+    char in[1024], out[1100];
+    printf("vertnes-ironsword " VERSION " - upright Ironsword: Wizards & Warriors II\n\n");
+    if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
+        printf("Usage: vertnes-ironsword [game.nes [upright.nes]]\n"
+               "Without a file name it looks for the game in its own folder.\n");
+        return 0;
+    }
+    if (argc < 2 && !find_game(argv[0], in, sizeof in)) {
+        fprintf(stderr, "No game found. Put your Ironsword .nes file (USA version, unzipped) in the\n"
+                        "same folder as this program and start it again, or drop the file on it.\n");
+        return 2;
+    }
+    const char *in_path = argc >= 2 ? argv[1] : in;
+    make_default_out_path(in_path, out, sizeof out);
+    return convert(in_path, argc >= 3 ? argv[2] : out);
+}
+
+int main(int argc, char **argv) {
+    int rc = run(argc, argv);
+#ifdef _WIN32
+    /* started by double-click or drag and drop: keep the window open */
+    DWORD pids[2];
+    if (GetConsoleProcessList(pids, 2) == 1) { printf("\nPress Enter to close."); fflush(stdout); getchar(); }
+#endif
+    return rc;
 }

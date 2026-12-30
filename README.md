@@ -1,34 +1,94 @@
-# ironsword_transform 2.0.1
+# vertnes-ironsword
 
-Turns *Ironsword: Wizards & Warriors II (USA)* into a 256x344 upright game for the nes_vert v3 core.
+Turns *Ironsword: Wizards & Warriors II* (NES, USA) into a game for upright screens, such as an arcade cabinet.
 
-    make
-    ./ironsword_transform "Ironsword (U).nes" "Ironsword (Vert).nes"
+![Sketch: the original picture next to the taller upright one](docs/images/taller-view.svg)
 
-Works on core 3.0.1. Core 3.0.2 also fixes the leftmost 1-8 pixels (see below).
+## Features
 
-## Why 1.x repeated ledges
-1.x filled the extra 104 lines from video memory. That holds 240 lines and the tall view needs 280, so the top and bottom bands showed the same rows (37-40 of the 44 bottom lines) and unscrolled rooms showed one stretched row. No choice of rows can fix that. Do not go back to reading CIRAM.
+- **See much more of the level.** The view of the level is more than half again as tall. You can see the ledge you're about to jump to and what is under you before you drop.
+- **Spot enemies and treasure earlier.** Monsters, chests and gems above and below the old picture now show up, right where the game has them.
+- **It's the real level.** The added parts come from the game's own maps, with nothing stretched, repeated or made up. Only small rooms such as shops, which are too short for the tall screen, get a little extra ground under the floor.
+- **The view stops where the level ends.** At the very top or bottom you never look past the edge of the world.
+- **The same game.** Controls, enemies, bosses, spells, treasures and secret codes are the original's. You just see more of it.
+- **The whole game.** Every area, from the first screen to the credits.
+- **Score, life and magic stay in view** at the bottom of the screen.
+- **Compare with the original.** Select + Up switches between the tall and the original view while you play. You can turn that off.
 
-## What 2.0 does
-- **Real map rows.** Bank 8 is a copy of the map bank (5) plus a runtime that decodes page -> block -> tile for every added row. Format notes are at the top of the source.
-- **The view stops at the map's edge.** The game picture normally sits 60 lines down. Near the top or bottom of a map, PAD_TOP ($4105) and PAD_BOT ($4106) change so that no line outside the map is needed. Their sum stays 103.
-- **Map expansion.** One-page rooms are 256 lines high, 24 short. They get three more tile rows under the floor, from `ext_block()`.
-- **Split at line 177, not 176.** 1.x leaked one picture line into the HUD.
-- **No split marker.** The game's marker tile $B8 is no longer drawn; sprite 0 is moved out of sight. The core only tests sprite 0's line.
-- **Enemies and items in the added area** go through the extended sprite queue, from the game's own layout tables (bank 9).
-- Tiles are redrawn only when the view crosses an 8-pixel line: about 6,900 cycles per frame on average instead of 35,000.
+The picture isn't turned, zoomed or squeezed. The title and spell screens keep their original size, in the middle of the screen.
 
-RAM used: $0447-$044E only (the game never touches it). Zero page $05-$17 is scratch during live play.
+This repo holds a small program that changes **your own** copy of the game. No game file is included.
 
-**2.0.1 fixes two serious bugs in 2.0.0 (both also in 1.4):** the runtime overwrote sound engine data at $068A-$0699, which could crash the game, and inventory bytes at $0454-$0456, which are also saved in passwords. Never use other RAM.
+## What you need
 
-## Core 3.0.2 (small, backward compatible)
-New surface 2 on $4110: one tile column for the left edge. The game's tile map is 32 columns wide, so while scrolling sideways the first partial column shows wrong tiles. A real console blanks those 8 pixels; this core shows them. Older cores ignore it, because the ROM writes surface 2 before surface 0.
+- Your Ironsword game file: USA version, unmodified, `.nes`, unzipped
+- [RetroArch](https://www.retroarch.com) or RetroPie
+- The **nes_vert core** for RetroArch, from [vertnes-libretro](https://github.com/michaeljdietz/vertnes-libretro). Take the newest version. Ordinary NES emulators can't show the taller picture.
 
-## Test
-- `tests/map_exact_suite.c`: redraws the tall view from the ROM's maps and compares every pixel in the added area, walks the top and bottom edge of every room, checks off-picture sprites, the score display, and (given the original ROM) that the game's memory stays identical.
-- `tests/playthrough.c` + `playthrough_driver.h`: guided run from the title screen through all five domains. The knight is steered between places, life, magic and keys are topped up; pickups, doors, kings, guardians and level changes are the game's own. Reaches the ending and credits (63,447 frames).
+## 1. Make the upright game
 
-## Not tested
-A playthrough by hand, the Raspberry Pi and the CRT. A room's exit door that opens during a boss fight is drawn by the game in its own picture only.
+Download the program. There is nothing to install or build.
+
+| System | Download |
+|---|---|
+| Windows | [vertnes-ironsword-windows.zip](downloads/vertnes-ironsword-windows.zip?raw=true) |
+| Mac (Apple chip or Intel, macOS 11 or newer) | [vertnes-ironsword-mac.zip](downloads/vertnes-ironsword-mac.zip?raw=true) |
+| RetroPie, 32-bit Raspberry Pi | [vertnes-ironsword-retropie.tar.gz](downloads/vertnes-ironsword-retropie.tar.gz?raw=true) |
+| Linux PC | [vertnes-ironsword-linux-pc.tar.gz](downloads/vertnes-ironsword-linux-pc.tar.gz?raw=true) |
+| 64-bit ARM Linux | [vertnes-ironsword-linux-arm64.tar.gz](downloads/vertnes-ironsword-linux-arm64.tar.gz?raw=true) |
+
+**Windows**
+
+1. Unzip it and put your `.nes` file in the same folder.
+2. Double-click `vertnes-ironsword.exe`. If Windows warns about an unknown publisher: *More info*, then *Run anyway*.
+
+**Mac**
+
+1. Unzip it and put your `.nes` file in the same folder.
+2. The program isn't signed by a registered developer, so macOS blocks it at first. Open Terminal, type `xattr -c` and a space, drag the program into the window and press Enter.
+3. Double-click the program.
+
+**Linux and RetroPie**
+
+    tar xzf vertnes-ironsword-*.tar.gz
+    ./vertnes-ironsword "Ironsword (U).nes"
+
+The new file appears next to the original, with `(Vert)` added to its name. The original stays as it is. If the program says it isn't the right game file, yours is another version or has been changed.
+
+## 2. Play it
+
+In RetroArch, load the core *NES Vertical v3 (Game-Agnostic)*, then the `(Vert)` file.
+
+- The picture is 256 x 344. It fills an upright screen; on a normal one it is a tall picture in the middle.
+- **Select** opens the spell screen, as in the original. Give it a button on your cabinet.
+- **Select + Up** switches between the tall and the original view. To stop that, set the core option `nesvert_view_flip` to `disabled` (core 3.0.3 or newer).
+- The core has no save states. Use the passwords the game gives you.
+
+## Good to know
+
+- An exit door that opens during a boss fight appears only in the original part of the picture.
+- Tested by program from the title screen to the credits. It hasn't been played through by hand yet.
+
+## For developers
+
+| Folder | What is in it |
+|---|---|
+| `ironsword_transform.c`, `sha1.c` | the program; plain C, `make` builds it, `release.sh` builds all downloads |
+| `tests/` | the test suite and the guided playthrough |
+| `research/`, `tools/` | the probes and scripts used to work the game out |
+| `docs/` | [how it works](docs/how-it-works.md) |
+
+Tests need the core's source and your ROM:
+
+    make test        CORE=path/to/core ROM="Ironsword (U).nes"
+    make playthrough CORE=path/to/core ROM="Ironsword (U).nes"
+
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+## Not official
+
+This is a fan project. It isn't connected with or approved by the makers or owners of *Ironsword: Wizards & Warriors II*. All names belong to their owners. Please don't ask for the game file.
+
+## License
+
+[MIT](LICENSE) for everything in this repo. The game itself isn't part of it.

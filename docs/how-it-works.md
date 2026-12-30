@@ -1,0 +1,38 @@
+# How it works
+
+## Why 1.x repeated ledges
+1.x filled the extra 104 lines from video memory. That holds 240 lines and the tall view needs 280, so the top and bottom bands showed the same rows, and rooms that don't scroll showed one stretched row. No choice of rows can fix that. Don't go back to reading video memory (CIRAM).
+
+## What 2.x does
+- **Real map rows.** Bank 8 is a copy of the map bank (5) plus a runtime that decodes page -> block -> tile for every added row.
+- **The view stops at the map's edge.** The game picture normally sits 60 lines down. Near the top or bottom of a map, PAD_TOP ($4105) and PAD_BOT ($4106) change so that no line outside the map is needed. Their sum stays 103.
+- **Map expansion.** One-page rooms are 256 lines high, 24 short. They get three more tile rows under the floor, from `ext_block()`.
+- **Split at line 177**, not 176. 1.x leaked one picture line into the score display.
+- **No split marker.** The game's marker tile $B8 is no longer drawn and sprite 0 is moved out of sight. The core only tests sprite 0's line.
+- **Enemies and items in the added area** go through the core's extended sprite queue, from the game's own layout tables (bank 9).
+- Tiles are redrawn only when the view crosses an 8-pixel line: about 6,900 cycles per frame on average instead of 35,000.
+- **Left edge.** Surface 2 on $4110 is one tile column for the first partial column while scrolling sideways. Needs core 3.0.2; older cores ignore it.
+
+## Memory
+RAM used: $0447-$044E only. Zero page $05-$17 is scratch during live play. **Never use other RAM:** $068A-$0699 is sound data, $0454-$045D the inventory.
+
+## The game's data
+Map, bank 5, 6 bytes per room at $88AF + room*6:
+
+| Offset | Table | Entry |
+|---|---|---|
+| +0 | page grid | byte [pageY * pagesWide + pageX] -> page |
+| +2 | page table | word [page] -> 64 blocks (8 x 8 of 32 x 32 pixels) |
+| +4 | block table | word [block] -> 16 tiles (4 x 4) |
+
+- Live copies: tables $31-$36, camera X $53/54, Y $55/56, last page column and row $40/$41, room $42. Collision is separate data in bank 2.
+- Handler vector $0452/$0453: $BA66 live play, $B4E8 and $B4DE spell screen (without and with spells), $B543 pause.
+- Key places for steering the test: kings in rooms 00 (472,225), 11 (112,968), 21 (110,200), 29 (100,110); spell chests 05 (48,208), 12, 25 (144,176), 2A; guardians 04, 10 (stand at 1826, jump and cast), 20 (830,1440), 2C (360,170); volcano entrance 1C (464,256) needs Down; final room 3B above line 768, x 384-895.
+- Move the knight only at the camera step (PC $EEEF, bank 0), at most 4 pixels per frame.
+
+## Tests
+`make test` (`tests/map_exact_suite.c`) redraws the tall view from the ROM's maps and compares every pixel of the added area in every room, checks off-picture sprites and the score display, and checks that the game's memory stays identical to the original's while the added code is charged no time. Result: 61,804 frames, 0 wrong pixels, 0 wrong sprites, 0 broken score displays, memory identical on 18,900 of 18,900 frames.
+
+**It still ends with FAIL**, for one reason: the bottom edge of room 0F is not reached, because the test walks into a door. 62 of 63 rooms are covered. The "pixels changed by the game" it counts in the game's own picture come from its edge walk outrunning the camera; smooth walks gave 0.
+
+`make playthrough` (`tests/playthrough.c`) runs from the title screen through all four domains, IceFire Mountain, the four elemental heads and Malkil to the credits. Life, magic and keys are topped up and the knight is steered between places; pickups, doors, kings, guardians and level changes are the game's own. Result: 63,447 frames, 44,748 checked, 0 wrong pixels, no crash.

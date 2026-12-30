@@ -1,0 +1,13 @@
+Upright Ironsword
+
+1. Put your own Ironsword: Wizards & Warriors II game file (USA version,
+   .nes, unzipped) in the same folder as this program.
+2. Start the program:
+     Windows   double-click vertnes-ironsword.exe
+     Mac       in Terminal: type  xattr -c  and a space, drag the program in,
+               press Enter. Then double-click the program.
+     Linux and RetroPie   ./vertnes-ironsword
+3. It writes the upright game next to the original: same name plus "(Vert)".
+
+Play the new file in RetroArch with the nes_vert core. Ordinary NES emulators
+show it wrong.
