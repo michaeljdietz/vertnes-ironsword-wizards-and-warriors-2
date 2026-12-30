@@ -5,12 +5,15 @@
  * compares it with the core's output, pixel by pixel. A repeated ledge, a
  * smear, a seam or a row that is one frame late all show up as wrong pixels.
  * It also checks that every sprite part the game cannot show in its own
- * picture, and only those, are in the extended sprite queue.
+ * picture, and only those, are in the extended sprite queue; that the score
+ * display is intact in every frame; and, if the original ROM is given, that the
+ * game's memory stays identical to the original's while the added code is
+ * charged no time (this is what catches overwritten sound or inventory data).
  *
  * Build (CORE = nes_vert_v3 source folder, 3.0.2 or newer):
  *   cc -O2 -I$CORE/include -I$CORE/src -o map_exact_suite tests/map_exact_suite.c \
  *      $CORE/src/{axrom,nes_ppu,nes_cpu,nes_apu,nes_vert_ext,sha1}.c
- * Run: ./map_exact_suite "Ironsword (Vert).nes" [frames per room, default 300]
+ * Run: ./map_exact_suite "Ironsword (Vert).nes" ["Ironsword (U).nes"] [frames per room, default 300]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +32,21 @@ static size_t aud_cb(const int16_t *d, size_t f) { (void)d; return f; }
 static void poll_cb(void) { }
 static int16_t in_cb(unsigned p, unsigned d, unsigned i, unsigned id) { (void)d; (void)i; return (p == 0 && id < 16) ? g_btn[id] : 0; }
 
+static int g_put, g_putx, g_puty;       /* player position to apply at the game's camera step */
+static int g_refund, g_was_in; static uint64_t g_last;
 static void hook(void *cpu, void *ctx) {
     ww_cpu_t *c = cpu; (void)ctx;
+    if (g_refund) {                      /* give back the time spent in the added code */
+        int in = g_mapper.active_bank >= 8 || (g_mapper.active_bank == 0 && ((c->pc >= 0xFF54 && c->pc < 0xFF80) || c->pc == 0xFFE3));
+        if (g_was_in) c->cycles = g_last;
+        g_last = c->cycles; g_was_in = in;
+    }
     if (!g_warped && g_mapper.active_bank == 0 && c->pc == 0x828A) { c->a = (uint8_t)g_room; g_warped = 1; }
+    if (g_put && c->pc == 0xEEEF && g_mapper.active_bank == 0) {
+        /* start of the game's camera routine: it scrolls by how far the player moved this frame */
+        uint8_t *w = g_mapper.wram; g_put = 0;
+        w[0x213] = (uint8_t)g_putx; w[0x226] = (uint8_t)(g_putx >> 8); w[0x24C] = (uint8_t)g_puty; w[0x25F] = (uint8_t)(g_puty >> 8);
+    }
     if (c->pc == 0xFFDD) { memcpy(g_nmi_ram, g_mapper.wram, 2048); g_have_nmi = 1; } /* what the runtime sees */
 }
 static int live(void) { const uint8_t *w = g_mapper.wram; return w[0x452] == 0x66 && w[0x453] == 0xBA && w[0x700] == 175; }
@@ -44,7 +59,7 @@ static int start_room(int r) {
         memset(g_btn, 0, sizeof g_btn);
         if (i >= 450 && i < 600 && i % 60 < 4) g_btn[RETRO_DEVICE_ID_JOYPAD_START] = 1;
         retro_run();
-        if (g_warped && live() && i > 650) { memset(g_btn, 0, sizeof g_btn); for (int k = 0; k < 30; k++) retro_run(); return live(); }
+        if (g_warped && live() && g_mapper.wram[0x42] == r) { memset(g_btn, 0, sizeof g_btn); return 1; }
     }
     return 0;
 }
@@ -108,61 +123,160 @@ static int off_parts(const uint8_t *w, part_t *o) {
     return n;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "usage: map_exact_suite <transformed.nes> [frames per room]\n"); return 2; }
-    FILE *f = fopen(argv[1], "rb"); if (!f) { perror(argv[1]); return 2; }
+
+static long hud_bad, tf, ext_bad, own_bad, setup_bad, spr_bad, spr_n, blank;
+static long seen[0x40];                /* checked frames per room */
+static int  seen_top[0x40], seen_bot[0x40];
+
+/* Checks the picture of the next frame, then runs it. Returns wrong pixels in the added area. */
+static long check_frame(void) {
+    const uint8_t *w = g_mapper.wram; long bad = 0;
+    if (!live() || !(g_vert_ext.ctrl & 1u)) { retro_run(); return 0; }
+    /* the core now holds everything the next frame will be drawn with */
+    int room = w[0x42] & 0x3F, cx = (int)rd16(w, 0x53), cy = (int)rd16(w, 0x55), ph = w[0x41] + 1;
+    int max = ph == 1 ? 0 : ph * 256 - 280, top = cy - 60;
+    if (top > max) top = max;
+    if (top < 0) top = 0;
+    if (g_vert_ext.pad_top != cy - top || g_vert_ext.pad_top + g_vert_ext.pad_bot + PF != 280) setup_bad++;
+    if (g_have_nmi) {
+        static part_t o[600]; int n = off_parts(g_nmi_ram, o); unsigned q = g_vert_ext.spr_count;
+        if (n > (int)NV_EXT_SPR_MAX) n = (int)NV_EXT_SPR_MAX;
+        spr_n += n;
+        if ((unsigned)n != q) spr_bad++;
+        else for (int k = 0; k < n; k++) {
+            const nv_ext_spr_t *e = &g_vert_ext.spr_queue[k];
+            if (e->x != o[k].x || e->y != o[k].y || e->tile != o[k].t || e->attr != o[k].a) { spr_bad++; break; }
+        }
+    }
+    for (int y = 0; y < 280; y++) for (int x = 0; x < 256; x++) {
+        int X = cx + x, Y = top + y, t = map_tile(w, X, Y); uint32_t c = 0xFFFFFFFFu;
+        if (t >= 0) {
+            int a = 0x1000 + t * 16 + (Y & 7), sh = 7 - (X & 7);
+            int v = (g_mapper.chr_ram[a] >> sh & 1) | (g_mapper.chr_ram[a + 8] >> sh & 1) << 1;
+            c = ww_ppu_nes_color(g_ppu.palette[v ? map_pal(w, X, Y) * 4 + v : 0]);
+        }
+        g_want[y * 256 + x] = c;
+    }
+    /* compare backgrounds only: draw the frame's tall picture again without sprites */
+    int own0 = g_vert_ext.pad_top; static uint32_t plain[NV_MAX_W * NV_MAX_H];
+    static nv_ext_state_t v; static ww_axrom_t m; v = g_vert_ext; m = g_mapper; v.spr_count = 0;
+    for (int s = 0; s < 64; s++) m.oam[s * 4] = 0xFF;
+    ww_ppu_t p = g_ppu;
+    retro_run(); tf++; seen[room]++;
+    if (top == 0) seen_top[room] = 1;
+    if (top == max) seen_bot[room] = 1;
+    if (!live()) return 0;             /* the room ended during this frame */
+    /* the score display's lettering: a scrambled split loses it */
+    int hud = 0;
+    for (int y = 184; y < 240; y++) for (int x = 0; x < 40; x++) hud += (g_native_fb[y * 256 + x] & 0xFFFFFFu) != 0;
+    int uni = 1; for (int q = 1; q < 256 * 200 && uni; q++) uni = g_native_fb[q] == g_native_fb[0];
+    if (uni) { blank++; return 0; }    /* screen switched off while a room loads */
+    if (hud < 250 || hud > 1400) hud_bad++;
+    nes_vert_ext_compose(&v, &p, &m, g_native_fb, plain);
+    for (int y = 0; y < 280; y++) for (int x = 0; x < 256; x++)
+        if ((plain[y * 256 + x] ^ g_want[y * 256 + x]) & 0xFFFFFFu) {
+            if (y >= own0 && y < own0 + PF) own_bad++;   /* the game may change its own picture (boss exit doors) */
+            else { ext_bad++; bad++; }
+        }
+    return bad;
+}
+
+static void setup(const char *rom) {
+    FILE *f = fopen(rom, "rb"); if (!f) { perror(rom); exit(2); }
     g_rom_len = fread(g_rom, 1, sizeof g_rom, f); fclose(f);
-    int frames = argc > 2 ? atoi(argv[2]) : 300;
     retro_set_environment(env_cb); retro_set_video_refresh(vid_cb); retro_set_audio_sample_batch(aud_cb);
     retro_set_input_poll(poll_cb); retro_set_input_state(in_cb); retro_init();
+}
 
-    long tf = 0, ext_bad = 0, own_bad = 0, setup_bad = 0, spr_bad = 0, spr_n = 0, blank = 0; int rooms = 0;
+/* Moves the player to a map position during the next frame; the game's own camera follows. */
+static void put_player(int x, int y) { g_putx = x; g_puty = y; g_put = 1; }
+
+#ifndef SUITE_NO_MAIN
+/* Random play on both ROMs, comparing the 2KB of work RAM after every frame. */
+static long compare_memory(const char *orig, const char *vert, int frames, long *total) {
+    static uint8_t rom[2][600000], log_[4000][2048]; size_t len[2]; const char *path[2] = { orig, vert }; long diff = 0;
+    for (int k = 0; k < 2; k++) { FILE *f = fopen(path[k], "rb"); if (!f) { perror(path[k]); exit(2); } len[k] = fread(rom[k], 1, sizeof rom[k], f); fclose(f); }
+    if (frames > 4000) frames = 4000;
     for (int r = 0; r < 0x3F; r++) {
-        if (!start_room(r)) { printf("room %02X did not start\n", r); continue; }
-        rooms++; srand((unsigned)r + 100u); int hold = 0, dir = 7; long rb = 0;
+        long first = -1, addr = 0;
+        for (int k = 0; k < 2; k++) {
+            memcpy(g_rom, rom[k], len[k]); g_rom_len = len[k]; g_refund = 1; g_was_in = 0;
+            if (!start_room(r)) continue;
+            srand((unsigned)r + 3u); int hold = 0, dir = 7;
+            for (int i = 0; i < frames; i++) {
+                memset(g_btn, 0, sizeof g_btn);
+                if (hold-- <= 0) { hold = 30 + rand() % 150; dir = (rand() % 2) ? 7 : 6; }
+                g_btn[dir] = 1;
+                if (i % 50 < 25) g_btn[8] = 1;
+                if (i % 70 < 5) g_btn[0] = 1;
+                if (rand() % 250 < 6) g_btn[4] = 1;
+                if (rand() % 700 == 0) g_btn[3] = 1;
+                retro_run();
+                if (k == 0) { memcpy(log_[i], g_mapper.wram, 2048); continue; }
+                (*total)++; int d = 0;
+                for (int a = 0; a < 2048; a++) {
+                    if (log_[i][a] == g_mapper.wram[a]) continue;
+                    if ((a >= 0x05 && a <= 0x17) || (a >= 0x100 && a < 0x200) || (a >= 0x447 && a <= 0x44E)) continue; /* scratch, stack, redraw key */
+                    if (a == 0x702 || a == 0x703 || (r == 0x10 && a >= 0x704 && a <= 0x723)) continue;                /* hidden sprites */
+                    if (first < 0) { first = i; addr = a; }
+                    d = 1;
+                }
+                diff += d;
+            }
+        }
+        if (first >= 0) printf("room %02X: memory differs from the original at frame %ld, $%03lX\n", r, first, addr);
+    }
+    g_refund = 0; memcpy(g_rom, rom[1], len[1]); g_rom_len = len[1];
+    return diff;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: map_exact_suite <transformed.nes> [original.nes] [frames per room]\n"); return 2; }
+    const char *orig = argc > 2 && atoi(argv[2]) == 0 ? argv[2] : NULL;
+    int frames = argc > (orig ? 3 : 2) ? atoi(argv[orig ? 3 : 2]) : 300, missing = 0;
+    long mem_n = 0, mem_bad = 0;
+    setup(argv[1]);
+    if (orig) mem_bad = compare_memory(orig, argv[1], frames, &mem_n);
+    for (int r = 0; r < 0x3F; r++) {
+        long rb = 0;
+        /* 1. random play */
+        if (!start_room(r)) { printf("room %02X did not start\n", r); missing++; continue; }
+        srand((unsigned)r + 100u); int hold = 0, dir = 7;
         for (int i = 0; i < frames; i++) {
             memset(g_btn, 0, sizeof g_btn);
             if (hold-- <= 0) { hold = 30 + rand() % 150; dir = (rand() % 2) ? 7 : 6; }
-            g_btn[dir] = 1; if (i % 50 < 25) g_btn[8] = 1; if (i % 70 < 5) g_btn[0] = 1;
-            if (rand() % 250 < 6) g_btn[4] = 1; if (rand() % 700 == 0) g_btn[3] = 1;
-            const uint8_t *w = g_mapper.wram;
-            if (!live() || !(g_vert_ext.ctrl & 1u)) { retro_run(); continue; }
-            /* the core now holds everything the next frame will be drawn with */
-            int cx = (int)rd16(w, 0x53), cy = (int)rd16(w, 0x55), ph = w[0x41] + 1;
-            int max = ph == 1 ? 0 : ph * 256 - 280, top = cy - 60;
-            if (top > max) top = max; if (top < 0) top = 0;
-            if (g_vert_ext.pad_top != cy - top || g_vert_ext.pad_top + g_vert_ext.pad_bot + PF != 280) setup_bad++;
-            if (g_have_nmi) {
-                static part_t o[600]; int n = off_parts(g_nmi_ram, o); unsigned q = g_vert_ext.spr_count;
-                spr_n += n; if ((unsigned)n != q) spr_bad++;
-                else for (int k = 0; k < n; k++) { const nv_ext_spr_t *e = &g_vert_ext.spr_queue[k];
-                    if (e->x != o[k].x || e->y != o[k].y || e->tile != o[k].t || e->attr != o[k].a) { spr_bad++; break; } }
-            }
-            for (int y = 0; y < 280; y++) for (int x = 0; x < 256; x++) {
-                int X = cx + x, Y = top + y, t = map_tile(w, X, Y); uint32_t c = 0xFFFFFFFFu;
-                if (t >= 0) { int a = 0x1000 + t * 16 + (Y & 7), s = 7 - (X & 7);
-                    int v = (g_mapper.chr_ram[a] >> s & 1) | (g_mapper.chr_ram[a + 8] >> s & 1) << 1;
-                    c = ww_ppu_nes_color(g_ppu.palette[v ? map_pal(w, X, Y) * 4 + v : 0]); }
-                g_want[y * 256 + x] = c;
-            }
-            int own0 = g_vert_ext.pad_top;
-            for (int s = 1; s < 64; s++) g_mapper.oam[s * 4] = 0xFF;   /* compare backgrounds only; the game rewrites these */
-            g_vert_ext.spr_count = 0;
-            retro_run(); tf++;
-            int uni = 1; for (int q = 1; q < 256 * 276 && uni; q++) uni = g_fb[q] == g_fb[0];
-            if (uni) { blank++; continue; }                            /* screen switched off while a room loads */
-            for (int y = 0; y < 280; y++) for (int x = 0; x < 256; x++)
-                if ((g_fb[y * 256 + x] ^ g_want[y * 256 + x]) & 0xFFFFFFu) {
-                    if (y >= own0 && y < own0 + PF) own_bad++;         /* the game may change its own picture (boss exit doors) */
-                    else { ext_bad++; rb++; }
-                }
+            g_btn[dir] = 1;
+            if (i % 50 < 25) g_btn[8] = 1;
+            if (i % 70 < 5) g_btn[0] = 1;
+            if (rand() % 250 < 6) g_btn[4] = 1;
+            if (rand() % 700 == 0) g_btn[3] = 1;
+            rb += check_frame();
+        }
+        /* 2. along the top edge and the bottom edge of the whole map */
+        if (!start_room(r)) { missing++; continue; }
+        memset(g_btn, 0, sizeof g_btn);
+        int pw = (g_mapper.wram[0x40] + 1) * 256, phx = (g_mapper.wram[0x41] + 1) * 256;
+        int px = (int)(g_mapper.wram[0x213] | g_mapper.wram[0x226] << 8), py = (int)(g_mapper.wram[0x24C] | g_mapper.wram[0x25F] << 8);
+        /* The shop and the dragon room mix colour sets that only fit the floor view the player can reach. */
+        int yt = (r == 0x21 || r == 0x3E) ? py : 24, yb = (r == 0x21 || r == 0x3E) ? py : phx - 24, still = 0, ocx = -1, ocy = -1;
+        int leg[4][2] = { { 24, yt }, { pw - 24, yt }, { pw - 24, yb }, { 24, yb } };
+        for (int l = 0; l < 4; l++, still = 0) for (int i = 0; i < 6000 && still < 20; i++) {
+            int ncx = (int)rd16(g_mapper.wram, 0x53), ncy = (int)rd16(g_mapper.wram, 0x55); /* wait for the camera at each corner */
+            still = (px == leg[l][0] && py == leg[l][1] && ncx == ocx && ncy == ocy) ? still + 1 : 0; ocx = ncx; ocy = ncy;
+            for (int k = 0; k < 3; k++) { px += (px < leg[l][0]) - (px > leg[l][0]); py += (py < leg[l][1]) - (py > leg[l][1]); }
+            if (g_mapper.wram[0x42] != r) break;
+            put_player(px, py); rb += check_frame();
         }
         if (rb) printf("room %02X: %ld wrong pixels in the added area\n", r, rb);
+        if (!seen[r] || !seen_top[r] || !seen_bot[r]) { printf("room %02X: frames %ld, top %s, bottom %s\n", r, seen[r], seen_top[r] ? "seen" : "NOT SEEN", seen_bot[r] ? "seen" : "NOT SEEN"); missing++; }
     }
-    int ok = rooms == 0x3F && !ext_bad && !setup_bad && !spr_bad;
-    printf("rooms %d/63, frames %ld (%ld blank while loading)\n", rooms, tf, blank);
+    int ok = !missing && !ext_bad && !setup_bad && !spr_bad && !hud_bad && !mem_bad;
+    printf("rooms fully covered %d/63, frames %ld (%ld blank while loading)\n", 63 - missing, tf, blank);
     printf("added area: %ld wrong pixels; layout errors: %ld; game's own picture: %ld pixels changed by the game\n", ext_bad, setup_bad, own_bad);
     printf("sprites outside the game's picture: %ld parts, %ld frames wrong\n", spr_n, spr_bad);
+    printf("score display broken: %ld frames\n", hud_bad);
+    if (orig) printf("memory identical to the original: %ld of %ld frames\n", mem_n - mem_bad, mem_n);
     printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+#endif

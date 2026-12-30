@@ -1,4 +1,4 @@
-/* ironsword_transform v2.0.0 - Standalone ROM transformer for
+/* ironsword_transform v2.0.1 - Standalone ROM transformer for
  * Ironsword: Wizards & Warriors II (USA) -> nes_vert v3.
  * Zero copyrighted ROM bytes are embedded in this source file.
  *
@@ -114,15 +114,15 @@ enum { /* opcodes used below */
 #define G_BACKDROP   0xDEu
 #define G_ROWOFS     0x038Bu
 
-/* Zero page $05-$14 is borrowed and put back; its copy lives in $068A-$0699.
- * $0447-$044E holds the redraw key, $0454-$0456 the column range. The game never wrote a nonzero value to
- * either range in a trace of the attract loop and all rooms. */
-#define ZP_FIRST 0x05u
-#define ZP_COUNT 16u
-#define RAM_ZPSAVE 0x068Au
+/* Zero page $05-$17 is scratch and is not put back: during live play the game's
+ * interrupt handler never returns to the code it interrupted (it resets the stack
+ * and restarts the main loop at $87B5), and it sets these bytes before reading them.
+ * Do NOT use other RAM. $0454-$045D is the inventory (saved in passwords),
+ * $067A-$0699 belongs to the sound engine; v1.x and 2.0.0 overwrote both.
+ * $0447-$044E holds the redraw key; the game never reads or writes it. */
 #define RAM_KEY    0x0447u    /* room, camY+1, top, camX+7, camX: low bytes without the low 3 bits */
 #define KEY_LEN    8u
-#define RAM_X0     0x0454u    /* first map column lo/hi, columns per row */
+#define ZP_X0      0x15u      /* first map column lo/hi, columns per row */
 
 #define PF_H      177u        /* native playfield lines: the game's split takes effect after line 176 */
 #define HUD_H     (240u - PF_H)
@@ -165,10 +165,8 @@ static void emit_exit(uint8_t *bank, unsigned next_bank) {
     bank[BANK_EXIT - 0x8000u + 4u] = 0x80;
 }
 
-/* Restore the borrowed zero page, leave turbo, return to bank 0. */
-static void emit_leave(asm_t *a, int loop) {
-    op1(a, LDX_I, ZP_COUNT - 1u);
-    L(a, loop); op2(a, LDA_AX, RAM_ZPSAVE); op1(a, STA_ZX, ZP_FIRST); op0(a, DEX); br(a, BPL, loop);
+/* Leave turbo, return to bank 0. */
+static void emit_leave(asm_t *a) {
     op1(a, LDA_I, 0); op2(a, STA_A, 0x410Eu);
     op2(a, JMP, BANK_EXIT);
 }
@@ -209,9 +207,9 @@ static void build_bank8(uint8_t *b8, const uint8_t *b5, const uint8_t *b0) {
     /* zero page while running */
     enum { BLK=0x05, PAGE=0x07, XL=0x09, XH=0x0A, YL=0x0B, YH=0x0C, ROWS=0x0D, BANDY=0x0E,
            LEFT=0x0F, RING=0x10, PAL=0x11, YPAGE=0x12, TROW=0x13, BROW=0x14 };
-    /* before the rows are drawn the same bytes hold the key ($05-$0C) */
+    /* before the rows are drawn some of the same bytes hold the key ($05-$0C) */
     enum { K=0x05, K_CY=0x06, K_TY=0x08, K_CX=0x0A, K_X0=0x0C, PAD=0x0D };
-    enum { l_save, l_notpause, l_notlive, l_live, l_top0, l_topok, l_cmp, l_redraw, l_store,
+    enum { l_notpause, l_notlive, l_live, l_top0, l_topok, l_cmp, l_redraw, l_store,
            l_sprites, l_pal2, l_palset, l_row, l_real, l_edgeon, l_block, l_tile, l_nowrap,
            l_rowdone, l_extrow, l_getblk, l_rows, l_nextcol, l_yok, l_band2, l_shoprow, l_doneband, l_nocarry, l_extcol, l_quit };
     asm_t as, *a = &as;
@@ -235,8 +233,6 @@ static void build_bank8(uint8_t *b8, const uint8_t *b5, const uint8_t *b0) {
     jp(a, JMP, l_quit);
 
     L(a, l_live);
-    op1(a, LDX_I, ZP_COUNT - 1u);
-    L(a, l_save); op1(a, LDA_ZX, ZP_FIRST); op2(a, STA_AX, RAM_ZPSAVE); op0(a, DEX); br(a, BPL, l_save);
 
     /* Sprite 0 is only the split marker. The core needs its Y, not its pixels. */
     op1(a, LDA_I, 0x60u); op2(a, STA_A, 0x0702u);             /* flipped, column 0 is empty */
@@ -304,15 +300,15 @@ static void build_bank8(uint8_t *b8, const uint8_t *b5, const uint8_t *b0) {
 
     /* left edge column: 36 map rows from the top, one tile each */
     op1(a, LDA_I, 2); op2(a, STA_A, 0x4110u);
-    op2(a, LDA_A, RAM_KEY + 7u); op2(a, STA_A, RAM_X0);
-    op1(a, LDA_Z, G_CAM_X + 1u); op2(a, STA_A, RAM_X0 + 1u);
-    op1(a, LDA_I, 1); op2(a, STA_A, RAM_X0 + 2u);
+    op2(a, LDA_A, RAM_KEY + 7u); op1(a, STA_Z, ZP_X0);
+    op1(a, LDA_Z, G_CAM_X + 1u); op1(a, STA_Z, ZP_X0 + 1u);
+    op1(a, LDA_I, 1); op1(a, STA_Z, ZP_X0 + 2u);
     op1(a, LDA_I, 36); op1(a, STA_Z, ROWS);
     op2(a, LDA_A, RAM_KEY + 3u); op1(a, STA_Z, YL); op2(a, LDA_A, RAM_KEY + 4u); op1(a, STA_Z, YH);
     jp(a, JSR, l_rows);
-    op2(a, LDA_A, RAM_KEY + 5u); op2(a, STA_A, RAM_X0);
-    op2(a, LDA_A, RAM_KEY + 6u); op2(a, STA_A, RAM_X0 + 1u);
-    op1(a, LDA_I, 32); op2(a, STA_A, RAM_X0 + 2u);
+    op2(a, LDA_A, RAM_KEY + 5u); op1(a, STA_Z, ZP_X0);
+    op2(a, LDA_A, RAM_KEY + 6u); op1(a, STA_Z, ZP_X0 + 1u);
+    op1(a, LDA_I, 32); op1(a, STA_Z, ZP_X0 + 2u);
 
     /* band 0: map rows top>>3 .. (camY+1)>>3 */
     op1(a, LDA_I, 0); op2(a, STA_A, 0x4110u);
@@ -340,8 +336,8 @@ static void build_bank8(uint8_t *b8, const uint8_t *b5, const uint8_t *b0) {
     /* --- draw ROWS map rows starting at line YH:YL into the selected band --- */
     L(a, l_rows); op1(a, LDA_I, 0); op1(a, STA_Z, BANDY);
     L(a, l_row);
-    op2(a, LDA_A, RAM_X0); op1(a, STA_Z, XL); op2(a, LDA_A, RAM_X0 + 1u); op1(a, STA_Z, XH);
-    op2(a, LDA_A, RAM_X0 + 2u); op1(a, STA_Z, LEFT);
+    op1(a, LDA_Z, ZP_X0); op1(a, STA_Z, XL); op1(a, LDA_Z, ZP_X0 + 1u); op1(a, STA_Z, XH);
+    op1(a, LDA_Z, ZP_X0 + 2u); op1(a, STA_Z, LEFT);
     op1(a, LDX_Z, RING); op2(a, STX_A, 0x4111u);
     op1(a, LDA_Z, BANDY); op2(a, STA_A, 0x4112u);
     op1(a, LDA_Z, YL); op0(a, LSR_A); op1(a, AND_I, 0x0C); op1(a, STA_Z, TROW);
@@ -415,7 +411,7 @@ static void build_bank9(uint8_t *b9, const uint8_t *b1, const uint8_t *b0) {
 
     enum { XB=0x05, YB=0x07, PTR=0x09, CNT=0x0B, FLIP=0x0C, SLOT=0x0D, OUTX=0x0E, OUTY=0x0F, OUTYH=0x10, SEEN=0x11, EXTRA=0x12 };
     enum { s_slot, s_next, s_xok, s_x1, s_y1, s_yok, s_vis, s_noflip, s_t0, s_t3, s_tB, s_tneg, s_have,
-           s_part, s_dxneg, s_dxpos, s_skip3, s_dyneg, s_emit, s_cont, s_done, s_leave, s_noinv, s_ccneg, s_ccdone, s_notplayer, s_next2, s_go, s_frame, s_dummy, s_nodummy };
+           s_part, s_dxneg, s_dxpos, s_skip3, s_dyneg, s_emit, s_cont, s_leave, s_noinv, s_ccneg, s_ccdone, s_notplayer, s_next2, s_go, s_frame, s_dummy, s_nodummy };
     asm_t as, *a = &as;
     a_begin(a, b9, SPR_CODE);
     op2(a, STA_A, 0x4120u);                                   /* clear the queue */
@@ -492,7 +488,7 @@ static void build_bank9(uint8_t *b9, const uint8_t *b1, const uint8_t *b0) {
     L(a, s_cont); op1(a, DEC_Z, CNT); br(a, BNE, s_part);
 
     L(a, s_next); op1(a, DEC_Z, SLOT); br(a, BMI, s_leave); jp(a, JMP, s_slot);
-    L(a, s_leave); emit_leave(a, s_done);
+    L(a, s_leave); emit_leave(a);
     a_end(a);
     if (a->pc > 0x8A8Cu) { fprintf(stderr, "INTERNAL: bank 9 code too long\n"); exit(2); }
     printf("  Sprite runtime: %u bytes in bank 9\n", a->pc - SPR_CODE);

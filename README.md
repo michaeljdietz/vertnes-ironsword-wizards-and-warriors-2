@@ -1,4 +1,4 @@
-# ironsword_transform 2.0.0
+# ironsword_transform 2.0.1
 
 Turns *Ironsword: Wizards & Warriors II (USA)* into a 256x344 upright game for the nes_vert v3 core.
 
@@ -19,13 +19,16 @@ Works on core 3.0.1. Core 3.0.2 also fixes the leftmost 1-8 pixels (see below).
 - **Enemies and items in the added area** go through the extended sprite queue, from the game's own layout tables (bank 9).
 - Tiles are redrawn only when the view crosses an 8-pixel line: about 6,900 cycles per frame on average instead of 35,000.
 
-RAM used: $0447-$044E, $0454-$0456, $068A-$0699. Zero page $05-$14 is borrowed and restored.
+RAM used: $0447-$044E only (the game never touches it). Zero page $05-$17 is scratch during live play.
+
+**2.0.1 fixes two serious bugs in 2.0.0 (both also in 1.4):** the runtime overwrote sound engine data at $068A-$0699, which could crash the game, and inventory bytes at $0454-$0456, which are also saved in passwords. Never use other RAM.
 
 ## Core 3.0.2 (small, backward compatible)
 New surface 2 on $4110: one tile column for the left edge. The game's tile map is 32 columns wide, so while scrolling sideways the first partial column shows wrong tiles. A real console blanks those 8 pixels; this core shows them. Older cores ignore it, because the ROM writes surface 2 before surface 0.
 
 ## Test
-`tests/map_exact_suite.c` redraws the whole tall view from the ROM's maps and compares every pixel, in all 63 rooms, plus every off-picture sprite part. It replaces is_avatar_suite.c, which assumed PAD_TOP = 60 and measured seams without ever failing on them.
+- `tests/map_exact_suite.c`: redraws the tall view from the ROM's maps and compares every pixel in the added area, walks the top and bottom edge of every room, checks off-picture sprites, the score display, and (given the original ROM) that the game's memory stays identical.
+- `tests/playthrough.c` + `playthrough_driver.h`: guided run from the title screen through all five domains. The knight is steered between places, life, magic and keys are topped up; pickups, doors, kings, guardians and level changes are the game's own. Reaches the ending and credits (63,447 frames).
 
 ## Not tested
-A full playthrough, the Raspberry Pi and the CRT. A room's exit door that opens during a boss fight is drawn by the game in its own picture only.
+A playthrough by hand, the Raspberry Pi and the CRT. A room's exit door that opens during a boss fight is drawn by the game in its own picture only.
