@@ -102,7 +102,7 @@ static bool convert(uint8_t *prg) {
 
 int main(int argc, char **argv) {
     static const romtool_t IRONSWORD = {
-        .program = "vertnes-ironsword", .version = "2.2.0",
+        .program = "vertnes-ironsword", .version = "2.2.1",
         .title = "upright Ironsword: Wizards & Warriors II",
         .wanted = "Ironsword: Wizards & Warriors II, USA version, unmodified, .nes format",
         .sha1 = "03130f8464b3f4418427bf124eb15fbaeb86e09d", .id = "ironsword_usa",

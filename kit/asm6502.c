@@ -192,6 +192,7 @@ static void directive(state_t *s, const char *p) {
     if (!known || *skip_spaces(p)) fail(s, "number expected");
     else if (!strcmp(name, "org")) s->pc = (unsigned)v;
     else if (!strcmp(name, "bank")) s->bank = (unsigned)v;
+    else if (!strcmp(name, "limit")) { if (s->pc > (unsigned)v) fail(s, "the code before this is too long"); }
     else fail(s, "unknown directive");
 }
 

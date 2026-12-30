@@ -10,6 +10,7 @@
  *   label:                address of what follows
  *   .bank 4               32 KB bank the next lines go to
  *   .org $8000            address of what follows ($8000-$FFFF)
+ *   .limit $8A00          an error if the code has gone past this address
  *   .byte 1, <label, >label
  *   LDA #name+1           all documented instructions, usual notation
  *   ; comment

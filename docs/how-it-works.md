@@ -17,7 +17,7 @@
 
 - **Enemies and items start outside the tall view.** The game's spawners use 48 pixels above and 208 below the camera; `spawns.s` changes that to 144 and 280, and the window that brings in a room's items from 48 to 112 above.
 
-- **Screens that are not a level.** Those with a status bar keep it where it is in play. When the spell screen opens, `draw_screen` moves its tiles once: the banner to the band above, the secret code to the band below, the swords inward. The spells and the frame around the choice follow the game's own table of places, which `screens.s` changes. Pause and GAME OVER leave the last picture as it is.
+- **Screens that are not a level.** Those with a status bar keep it where it is in play. When the spell screen opens, `draw_screen` moves its tiles once: the banner to the band above, the secret code to the band below, the swords inward. The spells and the frame around the choice follow the game's own table of places, which `screens.s` changes. Messages get their first line three rows higher and the others 25 lines lower; the picture stays. Pause and GAME OVER leave the last picture as it is.
 
 ## Memory
 RAM used: $0447-$044E only. Zero page $05-$17 is scratch during live play. **Never use other RAM:** $068A-$0699 is sound data, $0454-$045D the inventory.
@@ -50,4 +50,4 @@ Result: **PASS**. 63 of 63 rooms, 57,767 frames, 0 wrong pixels, memory the same
 
 `make playthrough` (`tests/playthrough.c`) plays from the title screen through all four domains and IceFire Mountain to the credits. Life, magic and keys are filled up and the knight is moved from place to place; pickups, doors, kings, guardians and level changes are the game's own. Every door has to lead to the right room and every guardian has to be beaten.
 
-Result: **PASS**. 67,789 frames, 46,406 of them live play and checked, 0 wrong pixels.
+Result: **PASS**. 62,718 frames, 46,406 of them live play and checked, 0 wrong pixels.

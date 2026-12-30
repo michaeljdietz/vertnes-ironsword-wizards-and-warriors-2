@@ -251,14 +251,15 @@ static void fight_heads(void) {
     expect(!heads_left(), "the four heads");
 }
 
-/* Malkil, then the ending runs by itself. */
-static void fight_malkil(int frames) {
-    for (int i = 0; i < frames; i++) {
+/* Malkil, then the ending runs by itself. He leaves the level at times; the knight waits inside. */
+static void fight_malkil(int limit) {
+    for (int i = 0; i < limit && word(ram, HANDLER) != CREDITS; i++) {
         if (playing() && ram[ROOM] == ROOM_FINAL) {
             int malkil = NOTHING;
             for (int e = FIRST_ENEMY; e < OBJECTS; e++) if (ram[STATE + e] >= MALKIL) malkil = e;
             if (malkil != NOTHING) {
-                int x = ram[X_LO + malkil] | ram[X_HI + malkil] << 8, y = ram[Y_LO + malkil] | ram[Y_HI + malkil] << 8;
+                int x = within(object_x(ram, malkil), 60, ram[LAST_PAGE_X] * 256 + 200);
+                int y = within(object_y(ram, malkil), 40, ram[LAST_PAGE_Y] * 256 + 200);
                 find_knight();
                 for (int k = 0; k < 3; k++) toward(x - 26, y);
                 put_knight(g_x, g_y);
@@ -359,7 +360,7 @@ static void icefire_mountain(void) {
     wait_frames(200, NOTHING);
     go(624, 740, 240);
     fight_heads();
-    fight_malkil(9000);
+    fight_malkil(20000);
 }
 
 int main(int argc, char **argv) {
