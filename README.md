@@ -70,7 +70,6 @@ In RetroArch, load the core *NES Vertical v3 (Game-Agnostic)*, then the `(Vert)`
 ## Good to know
 
 - A few enemies still appear in the middle of the picture, such as ones that burst out of something. The original does that too.
-- An exit door that opens during a boss fight appears only in the original part of the picture.
 - Tested by program from the title screen to the credits. It hasn't been played through by hand yet.
 
 ## For developers

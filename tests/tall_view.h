@@ -142,7 +142,7 @@ static long check_frame(void) {
     long wrong = 0;
     for (int y = 0; y < TALL_H; y++) for (int x = 0; x < 256; x++) {
         if (!((is[y * 256 + x] ^ want[y * 256 + x]) & 0xFFFFFFu)) continue;
-        if (y >= above && y < above + GAME_H) g_result.game_pixels++;   /* it may, such as for a boss's exit door */
+        if (y >= above && y < above + GAME_H) g_result.game_pixels++;   /* it may: it opens a passage, or is behind with its scrolling */
         else wrong++;
     }
     g_result.added_pixels += wrong;
