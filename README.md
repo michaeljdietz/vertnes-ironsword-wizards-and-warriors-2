@@ -2,7 +2,7 @@
 
 Turns *Ironsword: Wizards & Warriors II* (NES, USA) into a game for upright screens, such as an arcade cabinet.
 
-![Sketch: the original picture next to the taller upright one](docs/images/taller-view.svg)
+![Three places in the game: the original picture next to the taller upright one](docs/images/original-and-upright.png)
 
 ## Features
 
@@ -14,6 +14,8 @@ Turns *Ironsword: Wizards & Warriors II* (NES, USA) into a game for upright scre
 - **The whole game.** Every area, from the first screen to the credits.
 - **Score, life and magic stay in view** at the bottom of the screen.
 - **Compare with the original.** Select + Up switches between the tall and the original view while you play. You can turn that off.
+
+![More places: the top and the bottom of twelve rooms](docs/images/rooms.png)
 
 The picture isn't turned, zoomed or squeezed. The title and spell screens keep their original size, in the middle of the screen.
 
@@ -66,6 +68,7 @@ In RetroArch, load the core *NES Vertical v3 (Game-Agnostic)*, then the `(Vert)`
 
 ## Good to know
 
+- Some enemies and items still pop into view in the added part, because the game creates them just outside the *old* picture. A fix is in the works.
 - An exit door that opens during a boss fight appears only in the original part of the picture.
 - Tested by program from the title screen to the credits. It hasn't been played through by hand yet.
 

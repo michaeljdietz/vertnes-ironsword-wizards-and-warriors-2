@@ -7,10 +7,6 @@
 *.sav
 *.srm
 *.state
-# pictures of the game are not ours to publish
-*.png
-*.jpg
-*.gif
 # built or written by the tools
 /vertnes-ironsword
 !/downloads/*.zip

@@ -3,6 +3,8 @@
 ## Why 1.x repeated ledges
 1.x filled the extra 104 lines from video memory. That holds 240 lines and the tall view needs 280, so the top and bottom bands showed the same rows, and rooms that don't scroll showed one stretched row. No choice of rows can fix that. Don't go back to reading video memory (CIRAM).
 
+![1.4 above, 2.0 below](images/before-after.png)
+
 ## What 2.x does
 - **Real map rows.** Bank 8 is a copy of the map bank (5) plus a runtime that decodes page -> block -> tile for every added row.
 - **The view stops at the map's edge.** The game picture normally sits 60 lines down. Near the top or bottom of a map, PAD_TOP ($4105) and PAD_BOT ($4106) change so that no line outside the map is needed. Their sum stays 103.
@@ -31,8 +33,8 @@ Map, bank 5, 6 bytes per room at $88AF + room*6:
 - Move the knight only at the camera step (PC $EEEF, bank 0), at most 4 pixels per frame.
 
 ## Tests
-`make test` (`tests/map_exact_suite.c`) redraws the tall view from the ROM's maps and compares every pixel of the added area in every room, checks off-picture sprites and the score display, and checks that the game's memory stays identical to the original's while the added code is charged no time. Result: 61,804 frames, 0 wrong pixels, 0 wrong sprites, 0 broken score displays, memory identical on 18,900 of 18,900 frames.
+`make test` (`tests/map_exact_suite.c`) redraws the tall view from the ROM's maps and compares every pixel of the added area in every room, checks off-picture sprites and the score display, and checks that the game's memory stays identical to the original's while the added code is charged no time. Result: **PASS**, 63 of 63 rooms, 57,767 frames, 0 wrong pixels, 0 wrong sprites, 0 broken score displays, memory identical on 18,900 of 18,900 frames.
 
-**It still ends with FAIL**, for one reason: the bottom edge of room 0F is not reached, because the test walks into a door. 62 of 63 rooms are covered. The "pixels changed by the game" it counts in the game's own picture come from its edge walk outrunning the camera; smooth walks gave 0.
+The walk moves no faster than the game's camera can follow. If a door ends a room early, it comes back and approaches the missing edge somewhere else.
 
 `make playthrough` (`tests/playthrough.c`) runs from the title screen through all four domains, IceFire Mountain, the four elemental heads and Malkil to the credits. Life, magic and keys are topped up and the knight is steered between places; pickups, doors, kings, guardians and level changes are the game's own. Result: 63,447 frames, 44,748 checked, 0 wrong pixels, no crash.

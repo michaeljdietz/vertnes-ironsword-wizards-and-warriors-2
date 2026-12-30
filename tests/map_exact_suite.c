@@ -192,6 +192,42 @@ static void setup(const char *rom) {
 static void put_player(int x, int y) { g_putx = x; g_puty = y; g_put = 1; }
 
 #ifndef SUITE_NO_MAIN
+#define EDGE_TRIES 9
+static int g_px[2];                    /* where the walk has put the player */
+static void player_pos(void) {
+    const uint8_t *w = g_mapper.wram;
+    g_px[0] = w[0x213] | w[0x226] << 8; g_px[1] = w[0x24C] | w[0x25F] << 8;
+}
+
+/* Walks the player to x,y and checks every frame. At most 4 pixels per frame, and no
+ * further from the middle of the picture than needed to make the camera follow, so the
+ * game's own scrolling keeps up. That distance differs, so it grows while nothing moves.
+ * Returns 0 if the room was left on the way. */
+static int walk_to(int room, int x, int y, long *wrong) {
+    const uint8_t *w = g_mapper.wram;
+    int to[2] = { x, y }, still = 0, slack = 0, old[4] = { -1, -1, -1, -1 };
+    memset(g_btn, 0, sizeof g_btn);
+    for (int i = 0; i < 9000 && still < 60; i++) {
+        if (w[0x42] != room) return 0;
+        int cam[2] = { (int)rd16(w, 0x53), (int)rd16(w, 0x55) }, end[2] = { w[0x40] * 256, w[0x41] * 256 + 72 };
+        static const int lo[2] = { 0x58, 50 }, hi[2] = { 0xA8, 140 };
+        for (int k = 0; k < 4; k++) for (int a = 0; a < 2; a++) {
+            int n = g_px[a] + (g_px[a] < to[a]) - (g_px[a] > to[a]);
+            if (n > g_px[a] && n - cam[a] > hi[a] + slack && cam[a] < end[a]) continue;
+            if (n < g_px[a] && n - cam[a] < lo[a] - slack && cam[a] > 0) continue;
+            g_px[a] = n;
+        }
+        int now[4] = { g_px[0], g_px[1], cam[0], cam[1] };
+        int there = g_px[0] == x && g_px[1] == y;
+        if (now[2] != old[2] || now[3] != old[3]) slack = 0;     /* the camera follows again */
+        else if (!there && still > 2 && slack < 40) slack++;
+        still = memcmp(now, old, sizeof now) ? 0 : still + 1; memcpy(old, now, sizeof now);
+        if (there && still >= 20) break;
+        put_player(g_px[0], g_px[1]); *wrong += check_frame();
+    }
+    return w[0x42] == room;
+}
+
 /* Random play on both ROMs, comparing the 2KB of work RAM after every frame. */
 static long compare_memory(const char *orig, const char *vert, int frames, long *total) {
     static uint8_t rom[2][600000], log_[4000][2048]; size_t len[2]; const char *path[2] = { orig, vert }; long diff = 0;
@@ -254,18 +290,20 @@ int main(int argc, char **argv) {
         }
         /* 2. along the top edge and the bottom edge of the whole map */
         if (!start_room(r)) { missing++; continue; }
-        memset(g_btn, 0, sizeof g_btn);
-        int pw = (g_mapper.wram[0x40] + 1) * 256, phx = (g_mapper.wram[0x41] + 1) * 256;
-        int px = (int)(g_mapper.wram[0x213] | g_mapper.wram[0x226] << 8), py = (int)(g_mapper.wram[0x24C] | g_mapper.wram[0x25F] << 8);
+        int pw = (g_mapper.wram[0x40] + 1) * 256, ph = (g_mapper.wram[0x41] + 1) * 256;
+        player_pos();
         /* The shop and the dragon room mix colour sets that only fit the floor view the player can reach. */
-        int yt = (r == 0x21 || r == 0x3E) ? py : 24, yb = (r == 0x21 || r == 0x3E) ? py : phx - 24, still = 0, ocx = -1, ocy = -1;
+        int flat = r == 0x21 || r == 0x3E, yt = flat ? g_px[1] : 24, yb = flat ? g_px[1] : ph - 24;
         int leg[4][2] = { { 24, yt }, { pw - 24, yt }, { pw - 24, yb }, { 24, yb } };
-        for (int l = 0; l < 4; l++, still = 0) for (int i = 0; i < 6000 && still < 20; i++) {
-            int ncx = (int)rd16(g_mapper.wram, 0x53), ncy = (int)rd16(g_mapper.wram, 0x55); /* wait for the camera at each corner */
-            still = (px == leg[l][0] && py == leg[l][1] && ncx == ocx && ncy == ocy) ? still + 1 : 0; ocx = ncx; ocy = ncy;
-            for (int k = 0; k < 3; k++) { px += (px < leg[l][0]) - (px > leg[l][0]); py += (py < leg[l][1]) - (py > leg[l][1]); }
-            if (g_mapper.wram[0x42] != r) break;
-            put_player(px, py); rb += check_frame();
+        for (int l = 0; l < 4 && walk_to(r, leg[l][0], leg[l][1], &rb); l++) { }
+        /* 3. a door on the way ends the room early: come back and go straight up or down at
+         *    other places until both edges have been seen */
+        for (int t = 0; t < 2 * EDGE_TRIES; t++) {
+            int bottom = t & 1, x = 24 + (pw - 48) * (t / 2) / (EDGE_TRIES - 1);
+            if (bottom ? seen_bot[r] : seen_top[r]) continue;
+            if (!start_room(r)) break;
+            player_pos();
+            if (walk_to(r, x, g_px[1], &rb)) walk_to(r, x, bottom ? yb : yt, &rb);
         }
         if (rb) printf("room %02X: %ld wrong pixels in the added area\n", r, rb);
         if (!seen[r] || !seen_top[r] || !seen_bot[r]) { printf("room %02X: frames %ld, top %s, bottom %s\n", r, seen[r], seen_top[r] ? "seen" : "NOT SEEN", seen_bot[r] ? "seen" : "NOT SEEN"); missing++; }
