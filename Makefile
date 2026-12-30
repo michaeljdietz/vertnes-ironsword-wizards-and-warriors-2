@@ -11,7 +11,7 @@ PROBES   = $(basename $(notdir $(wildcard research/*.c)))
 
 all: vertnes-ironsword
 
-vertnes-ironsword: ironsword_transform.c sha1.c sha1.h
+vertnes-ironsword: ironsword_transform.c sha1.c sha1.h spawn_patches.h
 	$(CC) $(CFLAGS) -o $@ ironsword_transform.c sha1.c
 
 build out gfx:
@@ -21,10 +21,10 @@ build/vert.nes: vertnes-ironsword | build
 	@test -n "$(ROM)" || { echo 'set ROM="Ironsword (U).nes"'; exit 1; }
 	./vertnes-ironsword "$(ROM)" $@
 
-build/map_exact_suite: tests/map_exact_suite.c | build
+build/map_exact_suite: tests/map_exact_suite.c spawn_patches.h | build
 	$(TESTCC) -o $@ $< $(CORESRC)
 
-build/playthrough: tests/playthrough.c tests/playthrough_driver.h tests/map_exact_suite.c | build
+build/playthrough: tests/playthrough.c tests/playthrough_driver.h tests/map_exact_suite.c spawn_patches.h | build
 	$(TESTCC) -o $@ $< $(CORESRC)
 
 # every room against the maps in the ROM, and the game's memory against the original

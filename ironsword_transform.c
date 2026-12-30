@@ -1,9 +1,6 @@
-/* ironsword_transform v2.0.2 - Standalone ROM transformer for
+/* ironsword_transform v2.1.0 - Standalone ROM transformer for
  * Ironsword: Wizards & Warriors II (USA) -> nes_vert v3.
  * Zero copyrighted ROM bytes are embedded in this source file.
- *
- * 2.0.2 makes exactly the same ROM as 2.0.1. New: with no file name it looks for
- * the game next to itself, and its messages say what to do.
  *
  * v2: the extra picture above and below the playfield is decoded from the
  * game's own room maps. v1.x copied it out of video memory (CIRAM), which only
@@ -31,7 +28,8 @@
 #endif
 #include "sha1.h"
 
-#define VERSION "2.0.2"
+#define VERSION "2.1.0"
+#include "spawn_patches.h"
 
 #define IS_SRC_PRG_SIZE   (256u * 1024u)
 #define IS_DST_PRG_SIZE   (512u * 1024u)
@@ -620,6 +618,8 @@ static int convert(const char *in_path, const char *out_path) {
      * bank 0 $8CD6 LDA #$B8 -> LDA $3F (the tile it just read). */
     if (b0[0x0CD6u] != 0xA9 || b0[0x0CD7u] != 0xB8) { fprintf(stderr, "INTERNAL: marker code not found\n"); return 1; }
     b0[0x0CD6u] = 0xA5; b0[0x0CD7u] = 0x3F;
+
+    if (!apply_spawn_patches(out + 16u)) { fprintf(stderr, "INTERNAL: spawn code not found\n"); free(out); return 1; }
 
     /* Append 64-byte NESV v3 trailer */
     uint8_t *ftr = out + 16u + IS_DST_PRG_SIZE;

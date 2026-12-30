@@ -8,9 +8,10 @@ Turns *Ironsword: Wizards & Warriors II* (NES, USA) into a game for upright scre
 
 - **See much more of the level.** The view of the level is more than half again as tall. You can see the ledge you're about to jump to and what is under you before you drop.
 - **Spot enemies and treasure earlier.** Monsters, chests and gems above and below the old picture now show up, right where the game has them.
+- **Enemies still come from off screen.** The original creates them just outside its own, smaller picture. Here they start farther out, so they don't pop up in front of you, and just as many reach you.
 - **It's the real level.** The added parts come from the game's own maps, with nothing stretched, repeated or made up. Only small rooms such as shops, which are too short for the tall screen, get a little extra ground under the floor.
 - **The view stops where the level ends.** At the very top or bottom you never look past the edge of the world.
-- **The same game.** Controls, enemies, bosses, spells, treasures and secret codes are the original's. You just see more of it.
+- **The same game.** Controls, bosses, spells, treasures and secret codes are the original's. You just see more of it.
 - **The whole game.** Every area, from the first screen to the credits.
 - **Score, life and magic stay in view** at the bottom of the screen.
 - **Compare with the original.** Select + Up switches between the tall and the original view while you play. You can turn that off.
@@ -68,7 +69,7 @@ In RetroArch, load the core *NES Vertical v3 (Game-Agnostic)*, then the `(Vert)`
 
 ## Good to know
 
-- Some enemies and items still pop into view in the added part, because the game creates them just outside the *old* picture. A fix is in the works.
+- A few enemies still appear in the middle of the picture, such as ones that burst out of something. The original does that too.
 - An exit door that opens during a boss fight appears only in the original part of the picture.
 - Tested by program from the title screen to the credits. It hasn't been played through by hand yet.
 
@@ -76,7 +77,7 @@ In RetroArch, load the core *NES Vertical v3 (Game-Agnostic)*, then the `(Vert)`
 
 | Folder | What is in it |
 |---|---|
-| `ironsword_transform.c`, `sha1.c` | the program; plain C, `make` builds it, `release.sh` builds all downloads |
+| `ironsword_transform.c`, `spawn_patches.h`, `sha1.c` | the program; plain C, `make` builds it, `release.sh` builds all downloads |
 | `tests/` | the test suite and the guided playthrough |
 | `research/`, `tools/` | the probes and scripts used to work the game out |
 | `docs/` | [how it works](docs/how-it-works.md) |

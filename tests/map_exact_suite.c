@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "libretro_core.c"
+#include "../spawn_patches.h"
 
 #define PF 177                         /* lines of the game's own picture */
 static uint8_t  g_btn[16], g_rom[600000], g_nmi_ram[2048];
@@ -34,8 +35,24 @@ static int16_t in_cb(unsigned p, unsigned d, unsigned i, unsigned id) { (void)d;
 
 static int g_put, g_putx, g_puty;       /* player position to apply at the game's camera step */
 static int g_refund, g_was_in; static uint64_t g_last;
+static long g_spawns, g_spawns_seen;    /* enemies made by the spawners; inside the tall view */
+
+/* At the end of a spawner X is the new enemy's slot. It must be out of sight. */
+static void check_spawn(const ww_cpu_t *c) {
+    static const struct { int bank; uint16_t rts; } END[] = { { 0, 0xF42B }, { 0, 0xF46E }, { 4, 0xFA27 }, { 4, 0xFA6A }, { 0, 0xAA60 } };
+    for (size_t i = 0; i < sizeof END / sizeof *END; i++) {
+        if (c->pc != END[i].rts || g_mapper.active_bank != END[i].bank) continue;
+        const uint8_t *w = g_mapper.wram;
+        int x = (int16_t)(w[0x213 + c->x] | w[0x226 + c->x] << 8) - (w[0x53] | w[0x54] << 8);
+        int y = (int16_t)(w[0x24C + c->x] | w[0x25F + c->x] << 8) - (w[0x55] | w[0x56] << 8) + g_vert_ext.pad_top;
+        g_spawns++;
+        if (x > -16 && x < 256 && y > -16 && y < 280) g_spawns_seen++;
+    }
+}
+
 static void hook(void *cpu, void *ctx) {
     ww_cpu_t *c = cpu; (void)ctx;
+    check_spawn(c);
     if (g_refund) {                      /* give back the time spent in the added code */
         int in = g_mapper.active_bank >= 8 || (g_mapper.active_bank == 0 && ((c->pc >= 0xFF54 && c->pc < 0xFF80) || c->pc == 0xFFE3));
         if (g_was_in) c->cycles = g_last;
@@ -232,6 +249,8 @@ static int walk_to(int room, int x, int y, long *wrong) {
 static long compare_memory(const char *orig, const char *vert, int frames, long *total) {
     static uint8_t rom[2][600000], log_[4000][2048]; size_t len[2]; const char *path[2] = { orig, vert }; long diff = 0;
     for (int k = 0; k < 2; k++) { FILE *f = fopen(path[k], "rb"); if (!f) { perror(path[k]); exit(2); } len[k] = fread(rom[k], 1, sizeof rom[k], f); fclose(f); }
+    /* the one wanted difference: enemies and items start farther away */
+    if (!apply_spawn_patches(rom[0] + 16)) { fprintf(stderr, "%s: not the original game\n", orig); exit(2); }
     if (frames > 4000) frames = 4000;
     for (int r = 0; r < 0x3F; r++) {
         long first = -1, addr = 0;
@@ -308,10 +327,11 @@ int main(int argc, char **argv) {
         if (rb) printf("room %02X: %ld wrong pixels in the added area\n", r, rb);
         if (!seen[r] || !seen_top[r] || !seen_bot[r]) { printf("room %02X: frames %ld, top %s, bottom %s\n", r, seen[r], seen_top[r] ? "seen" : "NOT SEEN", seen_bot[r] ? "seen" : "NOT SEEN"); missing++; }
     }
-    int ok = !missing && !ext_bad && !setup_bad && !spr_bad && !hud_bad && !mem_bad;
+    int ok = !missing && !g_spawns_seen && g_spawns && !ext_bad && !setup_bad && !spr_bad && !hud_bad && !mem_bad;
     printf("rooms fully covered %d/63, frames %ld (%ld blank while loading)\n", 63 - missing, tf, blank);
     printf("added area: %ld wrong pixels; layout errors: %ld; game's own picture: %ld pixels changed by the game\n", ext_bad, setup_bad, own_bad);
     printf("sprites outside the game's picture: %ld parts, %ld frames wrong\n", spr_n, spr_bad);
+    printf("enemies created in view: %ld of %ld\n", g_spawns_seen, g_spawns);
     printf("score display broken: %ld frames\n", hud_bad);
     if (orig) printf("memory identical to the original: %ld of %ld frames\n", mem_n - mem_bad, mem_n);
     printf("%s\n", ok ? "PASS" : "FAIL");

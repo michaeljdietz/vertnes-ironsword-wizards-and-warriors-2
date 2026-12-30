@@ -15,6 +15,8 @@
 - Tiles are redrawn only when the view crosses an 8-pixel line: about 6,900 cycles per frame on average instead of 35,000.
 - **Left edge.** Surface 2 on $4110 is one tile column for the first partial column while scrolling sideways. Needs core 3.0.2; older cores ignore it.
 
+- **Enemies and items start outside the tall view.** The game's spawners use 48 pixels above and 208 below the camera; `spawn_patches.h` changes that to 144 and 280, and the window that brings in a room's items from 48 to 112 above.
+
 ## Memory
 RAM used: $0447-$044E only. Zero page $05-$17 is scratch during live play. **Never use other RAM:** $068A-$0699 is sound data, $0454-$045D the inventory.
 
@@ -33,8 +35,10 @@ Map, bank 5, 6 bytes per room at $88AF + room*6:
 - Move the knight only at the camera step (PC $EEEF, bank 0), at most 4 pixels per frame.
 
 ## Tests
-`make test` (`tests/map_exact_suite.c`) redraws the tall view from the ROM's maps and compares every pixel of the added area in every room, checks off-picture sprites and the score display, and checks that the game's memory stays identical to the original's while the added code is charged no time. Result: **PASS**, 63 of 63 rooms, 57,767 frames, 0 wrong pixels, 0 wrong sprites, 0 broken score displays, memory identical on 18,900 of 18,900 frames.
+`make test` (`tests/map_exact_suite.c`) redraws the tall view from the ROM's maps and compares every pixel of the added area in every room, checks off-picture sprites and the score display, and checks that the game's memory stays identical to the original's while the added code is charged no time. It also fails if a spawner places an enemy inside the tall view. The original gets the same spawn changes before its memory is compared.
+
+Result: **PASS**, 63 of 63 rooms, 0 wrong pixels, 0 wrong sprites, 0 broken score displays, no enemy created in view, memory identical on 18,900 of 18,900 frames.
 
 The walk moves no faster than the game's camera can follow. If a door ends a room early, it comes back and approaches the missing edge somewhere else.
 
-`make playthrough` (`tests/playthrough.c`) runs from the title screen through all four domains, IceFire Mountain, the four elemental heads and Malkil to the credits. Life, magic and keys are topped up and the knight is steered between places; pickups, doors, kings, guardians and level changes are the game's own. Result: 63,447 frames, 44,748 checked, 0 wrong pixels, no crash.
+`make playthrough` (`tests/playthrough.c`) runs from the title screen through all four domains, IceFire Mountain, the four elemental heads and Malkil to the credits. Life, magic and keys are topped up and the knight is steered between places; pickups, doors, kings, guardians and level changes are the game's own. Result: 67,789 frames, 46,406 checked, 0 wrong pixels, no crash.

@@ -1,5 +1,7 @@
 # Changes
 
+**2.1.0** Enemies and items no longer pop into view. The game creates them just outside its own, smaller picture; now they start outside the tall one. In the test, 34 of 87 enemies used to be created in view, now 0 of 87, and just as many reach the player, about half a second later. New game file: CRC e7408d2c.
+
 **2.0.2** The upright game is byte for byte the same as with 2.0.1 (CRC d9428d1a). The program finds the game in its own folder, says plainly what is wrong when it can't use a file, and comes ready-made for Windows, Mac, Linux and RetroPie.
 
 **2.0.1** Fixes two serious bugs in 2.0.0 and 1.4.0: added code overwrote sound data ($068A-$0699), which could crash the game, and inventory bytes ($0454-$0456), which are also saved in passwords. Playthrough test added.
