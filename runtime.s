@@ -32,7 +32,17 @@ SPR_ATTR      = $4125       ; also adds the sprite
 
 VIEW_ON       = $0F         ; tall view, extra sprites, no flicker, extra background
 EDGE_OFF      = $04         ; for BAND_CLEAR
+BANDS_OFF     = $07
 BANK_SWITCH   = $8000
+
+; ---- the console's picture memory
+PPU_CTRL      = $2000
+PPU_PLAIN     = $10         ; no interrupt, next address = + 1
+PPU_STATUS    = $2002
+PPU_ADDR      = $2006
+PPU_DATA      = $2007
+PPU_TILES     = $2000
+PPU_COLORS    = $23C0
 
 ; ---- the picture
 VIEW_H        = 280         ; lines of the level in the tall view
@@ -69,7 +79,15 @@ g_frame       = $030A       ; which look, $FF = none
 g_row_offset  = $038B
 g_handler     = $0452       ; what the frame interrupt runs:
 PLAYING       = $BA66
+IDLE          = $FF9A       ; while the next screen is made
 PAUSED        = $B543
+UNPAUSING     = $B52C
+UNPAUSING_2   = $B515       ; in one room
+MESSAGES      = $B400       ; and up: spells, "You have found ...", kings
+FROZEN_COUNT  = 4           ; pause, both ways out, game over
+GAME_OVER     = $B4F2       ; written over the level
+CONTINUE      = $B564
+ENDING        = $B625       ; Malkil is beaten
 g_sprites     = $0700
 
 ; ---- the game's object looks, low and high address bytes (copied to bank 9)
@@ -101,6 +119,8 @@ drawn_top     = $044A
 drawn_cam_x   = $044C
 drawn_edge_x  = $044E
 KEY_LENGTH    = 8
+NO_TILES      = $FF         ; instead of a room: the bands are empty
+OTHER_TILES   = $FE         ;   or hold something else. Both make play draw them again
 
 new_key       = $05         ; room; all others without the part inside a tile:
 key_cam_y     = $06         ;   camera Y + 1
@@ -134,6 +154,21 @@ part_x        = $0E
 part_y        = $0F
 game_drew_it  = $11
 extra_attr    = $12
+
+from_row      = $05         ; while arranging a screen; put back afterwards
+from_column   = $06
+to_row        = $07
+to_column     = $08
+row           = $09
+column        = $0A
+count         = $0B
+tint          = $0C         ; colors of the tiles in a band
+SAVED         = 8
+
+MESSAGE_TOP   = 48          ; lines above the game's own picture
+SPELLS_TOP    = 56
+BANNER_CORNER = $3F         ; tiles that tell the spell screen
+SWORD_KNOB    = $31
 
 FLOOR_TABLE   = $85D8       ; bank 8: per one-page room the blocks under its floor (add_floors)
 
@@ -185,19 +220,34 @@ draw_view:
     LDA #1
     STA FREE_TIME
 
-    ; paused: leave the picture as it is
-    LDA g_handler
-    CMP #<PAUSED
-    BNE not_paused
-    LDA g_handler+1
-    CMP #>PAUSED
-    BNE not_paused
+    ; the level stands still: leave the picture as it is
+    LDX #FROZEN_COUNT-1
+is_frozen:
+    LDA frozen_lo,X
+    CMP g_handler
+    BNE not_this
+    LDA frozen_hi,X
+    CMP g_handler+1
+    BEQ frozen
+not_this:
+    DEX
+    BPL is_frozen
+    BMI not_frozen
+frozen:
     STA SPR_CLEAR               ; the game hides its sprites too
+    LDA #VIEW_ON
+    STA VIEW_CTRL
 leave_tiles:
     LDA #0
     STA FREE_TIME
     JMP leave_bank
-not_paused:
+
+frozen_lo:
+    .byte <PAUSED, <UNPAUSING, <UNPAUSING_2, <GAME_OVER
+frozen_hi:
+    .byte >PAUSED, >UNPAUSING, >UNPAUSING_2, >GAME_OVER
+
+not_frozen:
     ; in live play sprite 0 is parked at the split
     LDA g_handler
     CMP #<PLAYING
@@ -209,11 +259,7 @@ not_paused:
     CMP #SPLIT_LINE
     BEQ playing
 not_playing:
-    LDA #0
-    STA VIEW_CTRL
-    LDA #$FF
-    STA drawn_key               ; no such room: forces a redraw
-    JMP leave_tiles
+    JMP draw_screen
 
 playing:
     ; Sprite 0 is only the split marker. The core needs its Y, not its pixels.
@@ -255,22 +301,7 @@ top_known:
     LDA g_cam_y
     SEC
     SBC key_top
-    STA temp
-    STA VIEW_TOP
-    LDA #EXTRA_LINES
-    SEC
-    SBC temp
-    STA VIEW_BOTTOM
-    LDA #1
-    STA STATUS_MODE
-    LDA #GAME_H
-    STA STATUS_LINE
-    LDA #STATUS_LINES+1
-    STA STATUS_H                ; one spare line keeps the total at 344
-    LDA g_backdrop
-    STA BLANK_COLOR
-    LDA #VIEW_ON
-    STA VIEW_CTRL
+    JSR show_view
 
     ; the edge column first: cores before 3.0.2 take it for band 0, which is rewritten below
     LDA #2
@@ -594,6 +625,341 @@ floor_block:
     ORA page_row
     TAY
     JMP read_block
+
+; ---- tall view on, with A lines above the game's own picture
+show_view:
+    STA VIEW_TOP
+    EOR #$FF
+    SEC
+    ADC #EXTRA_LINES            ; EXTRA_LINES - A
+    STA VIEW_BOTTOM
+    LDA #1
+    STA STATUS_MODE
+    LDA #GAME_H
+    STA STATUS_LINE
+    LDA #STATUS_LINES+1
+    STA STATUS_H                ; one spare line keeps the total at 344
+    LDA g_backdrop
+    STA BLANK_COLOR
+    LDA #VIEW_ON
+    STA VIEW_CTRL
+    RTS
+
+; ==== bank 8: screens that are not a level ==================================
+; Screens with a status bar keep it where it is in play. The spell screen is rearranged, too:
+;
+;   now                          native, rows and columns of tiles
+;   banner            above      rows 0-3
+;   swords            row 0      row 1; 4 columns nearer to the middle
+;   spells, QUIT      a column   their places come from screens.s
+;   secret code       below      rows 17 and 19
+;
+; "Above" and "below" are the core's extra bands, the rest is the game's own picture.
+draw_screen:
+    STA SPR_CLEAR
+    LDA g_sprites
+    CMP #SPLIT_LINE
+    BNE no_status_bar
+    LDX g_handler
+    LDA g_handler+1
+    CMP #>IDLE
+    BNE not_idle
+    CPX #<IDLE
+    BEQ view_off
+not_idle:
+    CMP #>MESSAGES
+    BEQ keep_status_bar
+    CMP #>CONTINUE
+    BNE maybe_ending
+    CPX #<CONTINUE
+    BEQ keep_status_bar
+maybe_ending:
+    CMP #>ENDING
+    BNE no_status_bar
+    CPX #<ENDING
+    BEQ keep_status_bar
+no_status_bar:
+    LDA #OTHER_TILES
+    STA drawn_key
+view_off:                       ; between two screens; keep the bands for GAME_OVER
+    LDA #0
+    STA VIEW_CTRL
+    JMP leave_tiles
+
+keep_status_bar:
+    LDX #SAVED-1                ; these screens may need the scratch memory themselves
+save_scratch:
+    LDA from_row,X
+    PHA
+    DEX
+    BPL save_scratch
+    LDA #EDGE_OFF
+    STA BAND_CLEAR
+
+    BIT PPU_STATUS
+    LDA #PPU_PLAIN
+    STA PPU_CTRL
+    LDA #0
+    LDX #4
+    JSR read_tile
+    CMP #BANNER_CORNER
+    BNE is_arranged
+    LDA #BANDS_OFF
+    STA BAND_CLEAR
+    JSR arrange_spells
+    LDA #OTHER_TILES
+    STA drawn_key
+is_arranged:
+    LDA #0                      ; the swords' new place tells the spell screen from others
+    LDX #6
+    JSR read_tile
+    CMP #SWORD_KNOB
+    BEQ show_spells
+    LDA #NO_TILES
+    CMP drawn_key
+    BEQ show_message
+    STA drawn_key
+    LDA #BANDS_OFF
+    STA BAND_CLEAR
+show_message:
+    LDA #MESSAGE_TOP
+    BNE show_screen
+show_spells:
+    LDA #SPELLS_TOP
+show_screen:
+    JSR show_view
+
+    LDX #0
+restore_scratch:
+    PLA
+    STA from_row,X
+    INX
+    CPX #SAVED
+    BNE restore_scratch
+    JMP leave_tiles
+
+arrange_spells:
+    LDA #0                      ; banner: rows 0-3 to the band above, tile rows 3-6
+    STA BAND_SELECT
+    STA BAND_FINE_X
+    STA BAND_FINE_Y
+    STA from_row
+    LDA #1
+    STA tint
+banner_row:
+    LDA from_row
+    CLC
+    ADC #3
+    LDX #4
+    LDY #24
+    JSR move_to_band
+    INC from_row
+    LDA from_row
+    CMP #4
+    BNE banner_row
+
+    LDA #1                      ; secret code: two rows to the band below
+    STA BAND_SELECT
+    STA BAND_FINE_Y             ; the game's own picture ends one line into a tile
+    LDA #0
+    STA BAND_FINE_X
+    STA tint
+    LDA #17
+    STA from_row
+    LDA #1
+    JSR code_row
+    LDA #19
+    STA from_row
+    LDA #3
+    JSR code_row
+
+    LDX #0                      ; QUIT: 4 tiles from row 9, column 7 to row 18, column 14
+quit_tile:
+    STX count
+    TXA
+    CLC
+    ADC #7
+    STA from_column
+    TAX
+    LDA #9
+    JSR read_tile
+    BEQ no_quit                 ; without spells there is a text here, from column 9 on
+    PHA
+    LDA #9
+    LDX from_column
+    LDY #0
+    JSR write_tile
+    PLA
+    TAY
+    LDA count
+    CLC
+    ADC #14
+    TAX
+    LDA #18
+    JSR write_tile
+    LDX count
+    INX
+    CPX #4
+    BNE quit_tile
+no_quit:
+
+    LDA #0                      ; swords: one row up, 4 columns inward
+    STA to_row
+sword_row:
+    LDX #0
+sword_column:
+    STX count
+    LDY count                   ; left: column 0-5 to 4-9
+    TXA
+    CLC
+    ADC #4
+    JSR move_sword_tile
+    LDA #31                     ; right: column 31-26 to 27-22
+    SEC
+    SBC count
+    TAY
+    SEC
+    SBC #4
+    JSR move_sword_tile
+    LDX count
+    INX
+    CPX #6
+    BNE sword_column
+
+    LDX #3                      ; nothing is left at the edges
+edge_column:
+    STX count
+    LDA to_row
+    LDY #0
+    JSR write_tile
+    LDA #31
+    SEC
+    SBC count
+    TAX
+    LDA to_row
+    LDY #0
+    JSR write_tile
+    LDX count
+    DEX
+    BPL edge_column
+    INC to_row
+    LDA to_row
+    CMP #21
+    BNE sword_row
+
+    LDA #>PPU_COLORS            ; colors, one byte for 4 x 4 tiles
+    STA PPU_ADDR
+    LDA #<PPU_COLORS
+    STA PPU_ADDR
+    LDX #0
+color_byte:
+    TXA
+    AND #7
+    TAY
+    LDA sword_colors,Y
+    CPX #8                      ; the hand guards are wider
+    BEQ store_color
+    CPX #10
+    BNE right_guard
+    ORA #$02
+right_guard:
+    CPX #13
+    BNE store_color
+    ORA #$08
+store_color:
+    STA PPU_DATA
+    INX
+    CPX #48
+    BNE color_byte
+    RTS
+
+sword_colors:
+    .byte $00, $AA, $00, $00, $00, $00, $AA, $00
+
+; the row from_row of the secret code to row A of the band
+code_row:
+    LDX #10
+    LDY #12
+    STY count
+    LDY #5
+    STY from_column
+    BNE move_tiles
+
+; Y tiles of row from_row to row A, column X of the selected band; from the same column on
+move_to_band:
+    STY count
+    STX from_column
+move_tiles:
+    STX BAND_COLUMN
+    STA BAND_ROW
+move_tile:
+    LDA from_row
+    LDX from_column
+    JSR read_tile
+    LDY tint
+    STY BAND_COLORS
+    STA BAND_TILE
+    LDA from_row
+    LDX from_column
+    LDY #0
+    JSR write_tile
+    INC from_column
+    DEC count
+    BNE move_tile
+    RTS
+
+; the tile at column Y of the row below to_row to column A of to_row. The outer columns are
+; always written; those that only the hand guard reaches keep what is there.
+move_sword_tile:
+    STA to_column
+    TYA
+    TAX
+    LDA to_row
+    CLC
+    ADC #1
+    JSR read_tile
+    TAY
+    BNE write_sword_tile
+    LDX count
+    CPX #4
+    BCS keep_tile
+write_sword_tile:
+    LDA to_row
+    LDX to_column
+    JMP write_tile
+keep_tile:
+    RTS
+
+; tile A = row A, column X of the game's picture
+read_tile:
+    JSR tile_address
+    LDA PPU_DATA                ; the console returns the one before first
+    LDA PPU_DATA
+    RTS
+
+; row A, column X = tile Y
+write_tile:
+    JSR tile_address
+    STY PPU_DATA
+    RTS
+
+tile_address:                   ; PPU_TILES + row * 32 + column
+    STA row
+    LSR
+    LSR
+    LSR
+    ORA #>PPU_TILES
+    STA PPU_ADDR
+    STX column
+    LDA row
+    ASL
+    ASL
+    ASL
+    ASL
+    ASL
+    ORA column
+    STA PPU_ADDR
+    RTS
 
 ; ==== bank 9: objects the game leaves out ===================================
 ; The game drops the parts of an object above line 0 and below line 246 of its picture.

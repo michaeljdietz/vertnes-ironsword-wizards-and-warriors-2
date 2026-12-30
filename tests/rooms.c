@@ -13,18 +13,6 @@
 
 /* ---- both parts ------------------------------------------------------------------------- */
 
-/* Starts a new game right in this room. */
-static bool start_in_room(int room) {
-    if (!switch_on()) return false;
-    g_warp.wanted = true; g_warp.room = room;
-    for (int i = 0; i < 1500; i++) {
-        press_start_at_title(i);
-        retro_run();
-        if (!g_warp.wanted && playing() && ram[ROOM] == room) { release_buttons(); return true; }
-    }
-    return false;
-}
-
 /* Buttons a player might press: runs, jumps, casts, sometimes looks up or pauses. */
 typedef struct { int hold, direction; } random_player_t;
 static void press_like_a_player(random_player_t *p, int frame) {

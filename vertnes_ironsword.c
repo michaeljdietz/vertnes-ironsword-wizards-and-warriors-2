@@ -2,6 +2,7 @@
  *
  *   runtime.s   the code added to the game: what is drawn above and below its own picture
  *   spawns.s    where enemies and items appear
+ *   screens.s   the spell screen's list
  *   this file   the program, and the extra floor for rooms shorter than the tall view
  *   kit/        what every game needs: assembler, file handling
  *
@@ -9,6 +10,7 @@
 #include "kit/asm6502.h"
 #include "kit/romtool.h"
 #include "runtime_s.h"
+#include "screens_s.h"
 #include "spawns_s.h"
 
 #include <stdio.h>
@@ -94,12 +96,13 @@ static bool convert(uint8_t *prg) {
     memset(at(prg, 8, VIEW_CODE), 0xFF, VECTORS - VIEW_CODE);
     return add_floors(prg)
         && asm6502(RUNTIME_SOURCE, prg, PRG_SIZE(16))
-        && asm6502(SPAWNS_SOURCE, prg, PRG_SIZE(16));
+        && asm6502(SPAWNS_SOURCE, prg, PRG_SIZE(16))
+        && asm6502(SCREENS_SOURCE, prg, PRG_SIZE(16));
 }
 
 int main(int argc, char **argv) {
     static const romtool_t IRONSWORD = {
-        .program = "vertnes-ironsword", .version = "2.1.1",
+        .program = "vertnes-ironsword", .version = "2.2.0",
         .title = "upright Ironsword: Wizards & Warriors II",
         .wanted = "Ironsword: Wizards & Warriors II, USA version, unmodified, .nes format",
         .sha1 = "03130f8464b3f4418427bf124eb15fbaeb86e09d", .id = "ironsword_usa",
