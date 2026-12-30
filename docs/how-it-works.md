@@ -8,14 +8,14 @@
 ## What 2.x does
 - **Real map rows.** Bank 8 is a copy of the map bank (5) plus a runtime that decodes page -> block -> tile for every added row.
 - **The view stops at the map's edge.** The game picture normally sits 60 lines down. Near the top or bottom of a map, PAD_TOP ($4105) and PAD_BOT ($4106) change so that no line outside the map is needed. Their sum stays 103.
-- **Map expansion.** One-page rooms are 256 lines high, 24 short. They get three more tile rows under the floor, from `ext_block()`.
+- **Map expansion.** One-page rooms are 256 lines high, 24 short. They get three more tile rows under the floor, from `floor_block()`.
 - **Split at line 177**, not 176. 1.x leaked one picture line into the score display.
 - **No split marker.** The game's marker tile $B8 is no longer drawn and sprite 0 is moved out of sight. The core only tests sprite 0's line.
 - **Enemies and items in the added area** go through the core's extended sprite queue, from the game's own layout tables (bank 9).
 - Tiles are redrawn only when the view crosses an 8-pixel line: about 6,900 cycles per frame on average instead of 35,000.
 - **Left edge.** Surface 2 on $4110 is one tile column for the first partial column while scrolling sideways. Needs core 3.0.2; older cores ignore it.
 
-- **Enemies and items start outside the tall view.** The game's spawners use 48 pixels above and 208 below the camera; `spawn_patches.h` changes that to 144 and 280, and the window that brings in a room's items from 48 to 112 above.
+- **Enemies and items start outside the tall view.** The game's spawners use 48 pixels above and 208 below the camera; `spawns.s` changes that to 144 and 280, and the window that brings in a room's items from 48 to 112 above.
 
 ## Memory
 RAM used: $0447-$044E only. Zero page $05-$17 is scratch during live play. **Never use other RAM:** $068A-$0699 is sound data, $0454-$045D the inventory.
@@ -35,10 +35,15 @@ Map, bank 5, 6 bytes per room at $88AF + room*6:
 - Move the knight only at the camera step (PC $EEEF, bank 0), at most 4 pixels per frame.
 
 ## Tests
-`make test` (`tests/map_exact_suite.c`) redraws the tall view from the ROM's maps and compares every pixel of the added area in every room, checks off-picture sprites and the score display, and checks that the game's memory stays identical to the original's while the added code is charged no time. It also fails if a spawner places an enemy inside the tall view. The original gets the same spawn changes before its memory is compared.
+`make test` (`tests/rooms.c`) works out the tall view from the ROM's maps and compares every pixel of the added part, in every room: with random play, and along the top and bottom edge of the level. It walks no faster than the game's camera can follow, and if a door ends a room early, it comes back and approaches the missing edge somewhere else. It also checks
 
-Result: **PASS**, 63 of 63 rooms, 0 wrong pixels, 0 wrong sprites, 0 broken score displays, no enemy created in view, memory identical on 18,900 of 18,900 frames.
+- the sprites outside the game's own picture, against the game's tables,
+- the status bar,
+- that spawners put enemies out of sight,
+- that the game's memory stays the same as the original's, given the same buttons, the same spawn changes and no time charged for the added code.
 
-The walk moves no faster than the game's camera can follow. If a door ends a room early, it comes back and approaches the missing edge somewhere else.
+Result: **PASS**. 63 of 63 rooms, 57,767 frames, 0 wrong pixels, memory the same in 18,900 of 18,900 frames.
 
-`make playthrough` (`tests/playthrough.c`) runs from the title screen through all four domains, IceFire Mountain, the four elemental heads and Malkil to the credits. Life, magic and keys are topped up and the knight is steered between places; pickups, doors, kings, guardians and level changes are the game's own. Result: 67,789 frames, 46,406 checked, 0 wrong pixels, no crash.
+`make playthrough` (`tests/playthrough.c`) plays from the title screen through all four domains and IceFire Mountain to the credits. Life, magic and keys are filled up and the knight is moved from place to place; pickups, doors, kings, guardians and level changes are the game's own. Every door has to lead to the right room and every guardian has to be beaten.
+
+Result: **PASS**. 67,789 frames, 46,406 of them live play and checked, 0 wrong pixels.

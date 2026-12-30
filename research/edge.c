@@ -1,6 +1,0 @@
-#include "h.h"
-static void xhook(ww_cpu_t*c){(void)c;}
-#define P(z) (w[z]|w[z+1]<<8)
-#define R(a) k[(a)&0xffff]
-static int tile(int X,int Y){uint8_t*w=g_mapper.wram;const uint8_t*k=g_mapper.prg_rom+4*32768;int W=w[0x40]+1,H=w[0x41]+1;if(Y<0||Y>=H*256||X<0||X>=W*256)return -1;int pg=R(P(0x31)+(Y>>8)*W+(X>>8));int pp=R(P(0x33)+pg*2)|R(P(0x33)+pg*2+1)<<8;int m=R(pp+((Y>>5)&7)*8+((X>>5)&7));int mp=R(P(0x35)+m*2)|R(P(0x35)+m*2+1)<<8;return R(mp+((Y>>3)&3)*4+((X>>3)&3));}
-int main(int c,char**v){init(v[1]);int rs[]={0,3,6,0x12,0x20,0x28,0x39,0x1a,0x33};for(int z=0;z<9;z++){start(rs[z]);srand(z);int hold=0,d=7;long n=0,l=0,rr=0,both=0,fx=0;int r42=g_mapper.wram[0x42],xo=0;for(int i=0;i<1500;i++){memset(B,0,16);if(hold--<=0){hold=30+rand()%150;d=rand()%2?7:6;}B[d]=1;if(i%50<25)B[8]=1;retro_run();uint8_t*w=g_mapper.wram;if(!live()||w[0x42]!=r42)break;int cx=P(0x53),cy=P(0x55);xo=(w[2]-cx)&255;if(!(cx&7))continue;fx++;for(int ty=2;ty<20;ty++){int row=((w[3]>>3)+ty)%30,col=(w[2]>>3)&31;int t=g_mapper.ciram[row*32+col];int L=tile(cx&~7,(cy&~7)+ty*8),Rr=tile((cx&~7)+256,(cy&~7)+ty*8);if(L==Rr)continue;n++;l+=t==L;rr+=t==Rr;}}printf("%02X fxframes %ld edge tiles %ld: matches left %ld right %ld; sx-cam %02X\n",rs[z],fx,n,l,rr,xo);}}

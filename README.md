@@ -75,17 +75,20 @@ In RetroArch, load the core *NES Vertical v3 (Game-Agnostic)*, then the `(Vert)`
 
 ## For developers
 
-| Folder | What is in it |
+| | |
 |---|---|
-| `ironsword_transform.c`, `spawn_patches.h`, `sha1.c` | the program; plain C, `make` builds it, `release.sh` builds all downloads |
-| `tests/` | the test suite and the guided playthrough |
-| `research/`, `tools/` | the probes and scripts used to work the game out |
-| `docs/` | [how it works](docs/how-it-works.md) |
+| `runtime.s` | the code added to the game: works out the tall view and draws what is above and below |
+| `spawns.s` | where enemies and items appear |
+| `vertnes_ironsword.c` | the program, and the extra ground under small rooms |
+| `kit/` | the parts any such program needs: 6502 assembler, file handling, building the downloads |
+| `tests/` | `rooms.c` checks every room, `playthrough.c` plays from the title to the credits |
+| `tools/disassemble.py` | reads the game's own code |
+| [docs/how-it-works.md](docs/how-it-works.md) | the ideas, the game's data, what the tests check |
 
-Tests need the core's source and your ROM:
+It is plain C without libraries. `make` builds the program, `make downloads` all the downloads. The tests need the [core's source](https://github.com/michaeljdietz/vertnes-libretro) and your game file:
 
-    make test        CORE=path/to/core ROM="Ironsword (U).nes"
-    make playthrough CORE=path/to/core ROM="Ironsword (U).nes"
+    make test        CORE=../vertnes-libretro ROM="Ironsword (U).nes"
+    make playthrough CORE=../vertnes-libretro ROM="Ironsword (U).nes"
 
 Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 

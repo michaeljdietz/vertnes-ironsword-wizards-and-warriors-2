@@ -1,45 +1,46 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra
 
-# For the tests only. The core has its own repo: CORE=folder that holds its src and include. ROMs are your own.
-CORE    ?= ../nes_vert_v3
+# For the tests only: the core's source (github.com/michaeljdietz/vertnes-libretro) and your game.
+CORE    ?= ../vertnes-libretro
 ROM     ?=
 FRAMES  ?= 300
-CORESRC  = $(addprefix $(CORE)/src/,axrom.c nes_ppu.c nes_cpu.c nes_apu.c nes_vert_ext.c sha1.c)
-TESTCC   = $(CC) -O2 -w -I$(CORE)/include -I$(CORE)/src -Itests
-PROBES   = $(basename $(notdir $(wildcard research/*.c)))
+
+SOURCES   = vertnes_ironsword.c kit/romtool.c kit/asm6502.c kit/sha1.c
+HEADERS   = kit/romtool.h kit/asm6502.h kit/sha1.h
+GAME_CODE = build/runtime_s.h build/spawns_s.h
+
+TEST_FLAGS = -O2 -Wall -Wextra -Ibuild -I$(CORE)/include -I$(CORE)/src
+TEST_CORE  = $(addprefix $(CORE)/src/,axrom.c nes_ppu.c nes_cpu.c nes_apu.c nes_vert_ext.c sha1.c)
 
 all: vertnes-ironsword
 
-vertnes-ironsword: ironsword_transform.c sha1.c sha1.h spawn_patches.h
-	$(CC) $(CFLAGS) -o $@ ironsword_transform.c sha1.c
+vertnes-ironsword: $(SOURCES) $(HEADERS) $(GAME_CODE)
+	$(CC) $(CFLAGS) -Ibuild -o $@ $(SOURCES)
 
-build out gfx:
-	mkdir -p $@
+# The added game code as C strings
+build/%_s.h: %.s kit/embed.sh
+	@mkdir -p build
+	sh kit/embed.sh $< > $@
 
-build/vert.nes: vertnes-ironsword | build
-	@test -n "$(ROM)" || { echo 'set ROM="Ironsword (U).nes"'; exit 1; }
+build/vert.nes: vertnes-ironsword
+	@test -n "$(ROM)" || { echo 'Set ROM="your Ironsword.nes"'; exit 1; }
 	./vertnes-ironsword "$(ROM)" $@
 
-build/map_exact_suite: tests/map_exact_suite.c spawn_patches.h | build
-	$(TESTCC) -o $@ $< $(CORESRC)
+build/rooms build/playthrough: build/%: tests/%.c tests/harness.h tests/tall_view.h kit/asm6502.c $(GAME_CODE)
+	@test -d "$(CORE)/src" || { echo "Core not found. Set CORE=folder with its src and include"; exit 1; }
+	$(CC) $(TEST_FLAGS) -o $@ $< kit/asm6502.c $(TEST_CORE)
 
-build/playthrough: tests/playthrough.c tests/playthrough_driver.h tests/map_exact_suite.c spawn_patches.h | build
-	$(TESTCC) -o $@ $< $(CORESRC)
+test: build/rooms build/vert.nes
+	./build/rooms build/vert.nes "$(ROM)" $(FRAMES)
 
-# every room against the maps in the ROM, and the game's memory against the original
-test: build/map_exact_suite build/vert.nes
-	./build/map_exact_suite build/vert.nes "$(ROM)" $(FRAMES)
-
-# guided run from the title screen to the credits
-playthrough: build/playthrough build/vert.nes | out
+playthrough: build/playthrough build/vert.nes
 	./build/playthrough build/vert.nes
 
-probes: $(addprefix build/,$(PROBES)) | out gfx
-$(addprefix build/,$(PROBES)): build/%: research/%.c research/h.h tests/playthrough_driver.h tests/map_exact_suite.c | build
-	$(TESTCC) -Iresearch -o $@ $< $(CORESRC)
+downloads: $(GAME_CODE)
+	sh kit/release.sh vertnes-ironsword $(SOURCES)
 
 clean:
 	rm -rf vertnes-ironsword build
 
-.PHONY: all test playthrough probes clean
+.PHONY: all test playthrough downloads clean

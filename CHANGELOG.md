@@ -1,5 +1,7 @@
 # Changes
 
+**2.1.1** Same game file as 2.1.0, cleaner code. The added game code is now readable assembly (`runtime.s`, `spawns.s`) instead of C calls that wrote it byte by byte; what other games can reuse is in `kit/`; both tests are rewritten and end in PASS or FAIL.
+
 **2.1.0** Enemies and items no longer pop into view. The game creates them just outside its own, smaller picture; now they start outside the tall one. In the test, 34 of 87 enemies used to be created in view, now 0 of 87, and just as many reach the player, about half a second later. New game file: CRC e7408d2c.
 
 **2.0.2** The upright game is byte for byte the same as with 2.0.1 (CRC d9428d1a). The program finds the game in its own folder, says plainly what is wrong when it can't use a file, and comes ready-made for Windows, Mac, Linux and RetroPie.
