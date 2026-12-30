@@ -1,0 +1,17 @@
+# never commit games, cores or anything cut out of a ROM
+*.nes
+*.zip
+*.7z
+*.so
+*.bin
+*.sav
+*.srm
+*.state
+# built or written by the tools
+/ironsword_transform
+/build/
+/out/
+/gfx/
+*.o
+*.ppm
+__pycache__/
