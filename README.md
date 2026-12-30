@@ -15,7 +15,7 @@ Turns *Ironsword: Wizards & Warriors II* (NES, USA) into a game for upright scre
 - **Score, life and magic stay in view** at the bottom of the screen.
 - **Compare with the original.** Select + Up switches between the tall and the original view while you play. You can turn that off.
 
-![More places: the top and the bottom of twelve rooms](docs/images/rooms.png)
+![A dragon, a cloud world, a fire cave and the spell screen, all upright](docs/images/gameplay.png)
 
 The picture isn't turned, zoomed or squeezed. The title and spell screens keep their original size, in the middle of the screen.
 
